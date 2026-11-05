@@ -32,6 +32,7 @@ __status__      = 'Development'
 from base64 import b64decode, b64encode
 from utils.disklayout import validate as validate_disklayout, DisklayoutInvalid
 from utils.mounts import validate_b64 as validate_mounts, MountsInvalid, upsert_entry, remove_entry, document_from_b64, request_entry_path
+from utils.osimagefilter import DEFAULT_B64 as DEFAULT_OSIMAGE_FILTER
 from utils.mountsrender import MountsRender
 from utils.service import Service
 from concurrent.futures import ThreadPoolExecutor
@@ -498,6 +499,7 @@ class Group():
             'prescript': '',
             'partscript': 'bW91bnQgLW8gbXBvbD1pbnRlcmxlYXZlIC10IHRtcGZzIHRtcGZzIC9zeXNyb290Cg==',
             'postscript': 'ZWNobyAndG1wZnMgLyB0bXBmcyBtcG9sPWludGVybGVhdmUgMCAwJyA+PiAvc3lzcm9vdC9ldGMvZnN0YWIK',
+            'osimage_filter': DEFAULT_OSIMAGE_FILTER,
             'setupbmc': False,
             'netboot': True,
             'bootmenu': False,

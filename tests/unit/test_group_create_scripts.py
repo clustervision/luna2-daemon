@@ -122,6 +122,20 @@ def test_an_existing_group_keeps_its_empty_filter_on_update(db):
     assert _stored_filter(db, 'old') == ''
 
 
+def test_an_operator_can_clear_the_filter_on_a_group(db):
+    """The create default must not take the choice away: an explicit empty value
+    clears the group's filter, and a later change does not seed it again."""
+    _cluster(db, 'auto')
+    _group(db, 'new')
+    assert _stored_filter(db, 'new'), 'a new group has no osimage_filter to clear'
+    _group(db, 'new', osimage_filter='')
+    stored = db.get_record(table='group', where='name = "new"')[0]['osimage_filter']
+    assert stored in (None, ''), f'the explicit clear left {stored!r} on the group'
+    _group(db, 'new', comment='touched')
+    stored = db.get_record(table='group', where='name = "new"')[0]['osimage_filter']
+    assert stored in (None, ''), f'a later change put {stored!r} back on the group'
+
+
 def test_a_node_in_the_group_inherits_the_default(db):
     """The filter is stored on the group only: the node resolves it at read time, so
     an operator editing the group's filter still reaches every node in it."""
@@ -138,6 +152,30 @@ def test_a_node_in_the_group_inherits_the_default(db):
     from utils.osimagefilter import DEFAULT_B64
     assert node['osimage_filter'] == DEFAULT_B64
     assert db.get_record(table='node', where='name = "node001"')[0]['osimage_filter'] in (None, '')
+
+
+def test_an_operator_can_clear_the_filter_on_a_node(db):
+    """A node with a filter of its own is back to inheriting the group's once the
+    operator clears it; nothing seeds the node's own column in its place."""
+    from base.node import Node
+    from utils.osimagefilter import DEFAULT_B64
+    own = 'eyJwcmVzZXJ2ZSI6IFsicm9vdCJdfQo='
+    _cluster(db, 'auto')
+    _group(db, 'new')
+    status, response = Node().update_node(name='node001', request_data={'config': {'node': {
+        'node001': {'group': 'new', 'osimage_filter': own}}}})
+    assert status is True, response
+    assert db.get_record(table='node', where='name = "node001"')[0]['osimage_filter'] == own
+    status, response = Node().update_node(
+        name='node001', request_data={'config': {'node': {'node001': {'osimage_filter': ''}}}})
+    assert status is True, response
+    stored = db.get_record(table='node', where='name = "node001"')[0]['osimage_filter']
+    assert stored in (None, ''), f'the explicit clear left {stored!r} on the node'
+    status, response = Node().get_node(name='node001')
+    assert status is True, response
+    node = response['config']['node']['node001']
+    assert node.get('_osimage_filter_source') == 'group', node.get('_osimage_filter_source')
+    assert node.get('osimage_filter') == DEFAULT_B64
 
 
 def test_the_default_is_a_filter_the_node_accepts(db):

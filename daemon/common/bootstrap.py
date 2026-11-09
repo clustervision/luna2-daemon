@@ -38,6 +38,7 @@ import time
 import hostlist
 from common.constant import CONSTANT
 from utils.helper import Helper
+from utils.osimagefilter import DEFAULT_B64 as DEFAULT_OSIMAGE_FILTER
 
 configParser = RawConfigParser()
 
@@ -555,7 +556,8 @@ def bootstrap(bootstrapfile=None):
             {'column': 'domain', 'value': 'cluster'},
             {'column': 'netboot', 'value': '1'},
             {'column': 'bootmenu', 'value': '0'},
-            {'column': 'osimageid', 'value': osimage}
+            {'column': 'osimageid', 'value': osimage},
+            {'column': 'osimage_filter', 'value': DEFAULT_OSIMAGE_FILTER}
         ]
     if install_mode in (None, 'legacy'):
         # the classic installer's diskless root. lpart mounts its own and writes its own fstab

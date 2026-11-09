@@ -86,3 +86,23 @@ def test_the_compute_group_gets_the_tmpfs_scripts_only_for_legacy(sqlite_db, tmp
     assert bool(group['partscript']) is seeded
     assert bool(group['postscript']) is seeded
     assert not group['prescript']
+
+
+@pytest.mark.parametrize('line', ['', 'INSTALL_MODE = legacy', 'INSTALL_MODE = auto'])
+def test_the_compute_group_gets_the_default_osimage_filter(sqlite_db, tmp_path, monkeypatch, line):
+    """TRIX-2277: nobody creates the bootstrapped group, so a fresh cluster would be the
+    one that syncs with no filter at all. It is stored whatever the install mode is."""
+    from base64 import b64decode
+    import json
+    bootstrapped(sqlite_db, tmp_path, monkeypatch, line)
+    group = Database().get_record(table='group', where="name = 'compute-group'")[0]
+    document = b64decode(group['osimage_filter'] or '').decode('utf-8')
+    assert document, 'the bootstrapped group has no osimage_filter'
+    assert sorted(json.loads(document)) == ['no_new_files', 'preserve', 'preserve_empty']
+
+
+def test_the_bootstrapped_nodes_carry_no_filter_of_their_own(sqlite_db, tmp_path, monkeypatch):
+    """They inherit the group's, so editing the group's filter still reaches them."""
+    bootstrapped(sqlite_db, tmp_path, monkeypatch, 'INSTALL_MODE = auto')
+    for node in Database().get_record(table='node'):
+        assert not node['osimage_filter']

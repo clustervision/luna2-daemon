@@ -23,4 +23,6 @@ include:
       # The installation writes these for its own cluster: a package update must not put ours back.
       RPM_EXCLUDE: "daemon/config/luna.ini daemon/config/bootstrap.ini daemon/config/gunicorn.py"
       RPM_SERVICE: "luna2-daemon"
+      # The installation's answers: a machine without them gets the stack's package first.
+      RPM_SITE_ANSWERS: "/trinity/trinityx-combined/site/group_vars/all.yml"
       RPM_CHECK: "/trinity/local/python/bin/python3 -c 'import daemon'"

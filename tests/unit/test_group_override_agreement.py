@@ -89,3 +89,29 @@ def test_a_group_holding_nothing_of_its_own_deviates_in_neither_read(db):
 
     db.insert('group', Helper().make_rows({'name': 'inherited'}))
     assert override_pair('inherited') == (False, False)
+
+
+def test_a_group_holding_its_own_install_mode_deviates_in_both_reads(db):
+    """install_mode has a cluster level above the group, so a group restating it
+    is a deviation and both reads say so."""
+    from utils.helper import Helper
+
+    db.insert('group', Helper().make_rows({'name': 'ownmode', 'install_mode': 'auto'}))
+    assert override_pair('ownmode') == (True, True)
+
+
+def test_every_overridable_field_reports_the_group_as_its_source(db):
+    """
+    The CLI stars a field on its source, and prints the deviation line on the
+    flag: a field that raises the flag without naming the group as its source
+    gives a group the line and no star to explain it.
+    """
+    from base.group import Group, OVERRIDABLE
+    from utils.helper import Helper
+
+    for index, field in enumerate(OVERRIDABLE):
+        name = f'holds{index:03d}'
+        db.insert('group', Helper().make_rows({'name': name, field: 'somevalue'}))
+        _, single = Group().get_group(name=name)
+        assert single['config']['group'][name].get(f'_{field}_source') == 'group', \
+            f'a group holding its own {field} does not report itself as the source'

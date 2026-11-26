@@ -130,7 +130,8 @@ class Node():
                 'provision_fallback': 'http',
                 'provision_interface': 'BOOTIF',
                 'kerneloptions': None,
-                'ipxe_kernel': 'default'
+                'ipxe_kernel': 'default',
+                'install_mode': 'legacy'
             }
             for node in nodes:
                 node_name = node['name']
@@ -188,7 +189,8 @@ class Node():
                                 node[key] = str(Helper().make_bool(node[key]))
                             node[key] = node[key] or value
                             node['_override'] = True
-                for key in NODE_DOCUMENTS:
+                for key in NODE_DOCUMENTS + ['osimagetagid', 'redfishsetupid', 'biosconfigid',
+                                             'unmanaged_bmc_users']:
                     if node.get(key):
                         node['_override'] = True
                 # -------------

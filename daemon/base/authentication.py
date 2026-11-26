@@ -30,6 +30,7 @@ __email__       = 'sumit.sharma@clustervision.com'
 __status__      = 'Development'
 
 import logging
+from time import time
 from datetime import datetime, timedelta
 from re import search
 from jwt import encode, decode, exceptions
@@ -45,6 +46,9 @@ from common.constant import CONSTANT
 # are fetched by an installer that has a token, which is why the line sits where
 # it does. Kept here, where it is enforced, and read by whatever else must agree.
 TOKEN_GATED_EXTENSIONS = ('.gz', '.tar', '.bz', '.bz2', '.torrent')
+
+# How long after a password login its token may be renewed, when [API] RENEW says nothing.
+RENEW_DEFAULT = 7*24*60*60
 
 
 class Authentication():
@@ -66,6 +70,8 @@ class Authentication():
         status = False
         message, jwt_token = "", ""
 
+        if request_data and 'token' in request_data and 'username' not in request_data:
+            return self.renew(request_data['token'])
         if request_data:
             if 'username' in request_data:
                 username = request_data['username']
@@ -83,7 +89,11 @@ class Authentication():
                                 # the delegate vouched for somebody: the token is that person's
                                 user_id, message = self.delegate(user_id, username, on_behalf_of)
                             if user_id is not None:
-                                jwt_token = encode({'id': user_id, 'exp': expiry_time}, api_key, 'HS256')
+                                claims = {'id': user_id, 'exp': expiry_time}
+                                if not on_behalf_of:
+                                    # only a password login can be renewed, and until RENEW after it
+                                    claims['auth_time'] = int(time())
+                                jwt_token = encode(claims, api_key, 'HS256')
                                 message = f'Authentication token generated, Token {jwt_token}'
                                 self.logger.debug(message)
                                 status = True
@@ -134,6 +144,45 @@ class Authentication():
         return status, response
 
 
+    def renew(self, token=None):
+        """
+        A token from a password login is exchanged for a new one without the password, until
+        [API] RENEW after that login. The person must still be enabled and still be who the
+        source they logged in through says they are; the new token keeps the login time.
+        Output - as get_token.
+        """
+        api_key = CONSTANT['API']['SECRET_KEY']
+        claims, user, user_id = {}, {}, None
+        try:
+            claims = decode(str(token), api_key, algorithms=['HS256'], options={'verify_exp': False})
+        except exceptions.InvalidTokenError:
+            message = 'Token is invalid'
+        else:
+            period = CONSTANT['API'].get('RENEW')
+            if 'auth_time' not in claims:
+                message = 'This token cannot be renewed, log in with your password'
+            elif claims['auth_time'] + int(RENEW_DEFAULT if period in (None, '') else period) <= time():
+                message = 'This login is too old to be renewed, log in with your password'
+            else:
+                rows = Database().get_record(table='user', where=f"id = '{claims.get('id')}'")
+                user = rows[0] if rows else {}
+                message = 'The user of this token does not exist any more'
+        if user:
+            user_id, message = self.resolved_login([user['source']], user['username'],
+                                                   user['external_id'] or user['username'])
+        if user_id is None:
+            self.logger.warning(f'token not renewed: {message}')
+            Audit().record(userid=claims.get('id'), username=user.get('username'), source=user.get('source'),
+                           method='POST', path='/token', outcome='refused', code=401, detail=f'renewal: {message}')
+            return False, {'message': message}
+        expiry_time = datetime.utcnow() + timedelta(seconds=int(CONSTANT['API']['EXPIRY']))
+        jwt_token = encode({'id': user_id, 'exp': expiry_time, 'auth_time': claims['auth_time']}, api_key, 'HS256')
+        self.logger.debug(f"Authentication token of {user['username']} renewed")
+        Audit().record(userid=user_id, username=user['username'], source=user['source'], method='POST',
+                       path='/token', outcome='renewed', code=201)
+        return True, {'token': jwt_token}
+
+
     def delegate(self, delegate_id=None, delegate_name=None, person=None):
         """
         A user carrying the delegate flag vouches for a person: the person is resolved through
@@ -146,10 +195,23 @@ class Authentication():
             return None, f'User {delegate_name} may not obtain a token on behalf of others'
         if person == CONSTANT['API']['USERNAME']:
             return None, 'The configuration-file account cannot be delegated to'
+        user_id, message = self.resolved_login(self.chain(), person)
+        if user_id is not None and self._is_delegate(user_id):
+            return None, f'User {person} is a delegate and cannot be delegated to'
+        return user_id, message
+
+
+    def resolved_login(self, sources=None, person=None, external_id=None):
+        """
+        The first of the sources that knows the person without a credential makes them a
+        Luna user through login_identity. Given an external_id, the source must still name
+        that id for them.
+        Output - the person's id and a message, or None and the reason.
+        """
         from utils.journal import Journal
         plugins_path = CONSTANT['PLUGINS']['PLUGINS_DIRECTORY']
         auth_plugins = Helper().plugin_finder(f'{plugins_path}/auth')
-        for source in self.chain():
+        for source in sources:
             try:
                 plugin_class = Helper().plugin_load(auth_plugins, 'auth', [source])
                 if not plugin_class:
@@ -160,13 +222,12 @@ class Authentication():
                 continue
             if not known:
                 continue
+            if external_id is not None and str(result.get('external_id') or person) != str(external_id):
+                return None, f'User {person} is not the same person at source {source} any more'
             journaled, message = Journal().add_request(function="User.login_identity", object=source, payload=result)
             if not journaled:
-                self.logger.warning(f"delegated login of {person} not journaled: {message}; the table sync repairs the peer")
-            user_id, message = User().login_identity(source, result)
-            if user_id is not None and self._is_delegate(user_id):
-                return None, f'User {person} is a delegate and cannot be delegated to'
-            return user_id, message
+                self.logger.warning(f"login of {person} without a credential not journaled: {message}; the table sync repairs the peer")
+            return User().login_identity(source, result)
         return None, f'User {person} is not known to any authentication source'
 
 

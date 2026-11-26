@@ -159,7 +159,8 @@ def set_constants(section=None, option=None, item=None):
     """
     This method set the value in the Constant.
     """
-    if option == 'EXPIRY':
+    # RENEW reads as EXPIRY does; left empty it keeps the default applied where it is used
+    if option == 'EXPIRY' or (option == 'RENEW' and item):
         if item:
             value = str(item).strip().lower()
             if value.endswith('h'):

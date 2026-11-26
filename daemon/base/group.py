@@ -52,7 +52,8 @@ from common.validate_body import body_checked
 # therefore mean the group deviates from what it would otherwise be given.
 # One list: the listing and the single read must answer the same question.
 OVERRIDABLE = ['provision_interface', 'provision_method', 'provision_fallback',
-               'kerneloptions', 'ipxe_kernel', 'unmanaged_bmc_users', 'mounts']
+               'kerneloptions', 'ipxe_kernel', 'unmanaged_bmc_users', 'mounts',
+               'install_mode']
 
 # The named things a group points at: the key the payload carries, the table that
 # name belongs to, how that table is spelled when we have to say it is missing, and

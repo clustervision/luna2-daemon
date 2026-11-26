@@ -41,7 +41,7 @@ def db(tmp_path):
     constant.CONSTANT['DATABASE']['DATABASE'] = str(tmp_path / 'unit.db')
     database.local_thread.connection = None
     for table in ['group', 'node', 'cluster', 'osimage', 'osimagetag', 'bmcsetup',
-                  'redfishsetup', 'network', 'groupinterface', 'nodeinterface',
+                  'redfishsetup', 'biosconfig', 'network', 'groupinterface', 'nodeinterface',
                   'ipaddress', 'monitor', 'queue', 'route', 'routemap',
                   'groupsecrets', 'nodesecrets', 'switch', 'cloud']:
         Database().create(table, DBStructure().get_database_table_structure(table))
@@ -113,6 +113,64 @@ def test_a_node_inheriting_its_group_s_route_does_not_deviate(db, seed):
 def test_nothing_of_its_own_means_no_deviation(db, seed):
     assert node_flags('node001') == (False, False)
     assert group_flags('compute') == (False, False)
+
+
+# what a node is, where it belongs and who may reach it: not something it holds
+NOT_HELD = {'id', 'name', 'groupid', 'owners', 'usergroups', 'access'}
+
+
+def held_columns(table):
+    """The columns of a table that can hold a value of the node's or group's own."""
+    from utils.dbstructure import DBStructure
+    return [column for column in DBStructure().get_database_table_structure(table)
+            if column['column'] not in NOT_HELD]
+
+
+def own_value(db, column):
+    """Something to hold in that column; for a reference, a row that exists."""
+    from utils.helper import Helper
+    if column['datatype'] != 'INTEGER':
+        return 'somevalue'
+    if not column['column'].endswith('id'):
+        return 1
+    return db.insert(column['column'][:-2], Helper().make_rows({'name': 'own'}))
+
+
+def test_both_reads_agree_on_every_column_a_node_can_hold(db, seed):
+    """
+    Enumerated from the schema: 'luna node list' stars a node on the listing's flag
+    and 'luna node show' prints the deviation line on the single read's, so a column
+    only one of them knows about gives the same node two answers.
+    """
+    from utils.helper import Helper
+
+    deviating = set()
+    for index, column in enumerate(held_columns('node')):
+        name = f'holds{index:03d}'
+        db.insert('node', Helper().make_rows({'name': name, 'groupid': seed['groupid'],
+                                              column['column']: own_value(db, column)}))
+        listed, shown = node_flags(name)
+        assert listed == shown, f"listing and single read disagree on a node holding " \
+            f"its own {column['column']}: list says {listed}, show says {shown}"
+        if shown:
+            deviating.add(column['column'])
+    # agreement must not come from answering False to everything
+    assert {'install_mode', 'osimagetagid', 'redfishsetupid', 'biosconfigid',
+            'unmanaged_bmc_users'} <= deviating
+
+
+def test_a_node_inheriting_everything_its_group_holds_does_not_deviate(db):
+    """The other direction, for every column a group shares with a node at once."""
+    from utils.helper import Helper
+
+    shared = {column['column'] for column in held_columns('node')}
+    row = {column['column']: own_value(db, column)
+           for column in held_columns('group') if column['column'] in shared}
+    groupid = db.insert('group', Helper().make_rows({'name': 'holder', **row}))
+    db.insert('node', Helper().make_rows({'name': 'heir', 'groupid': groupid}))
+    assert {'install_mode', 'osimagetagid', 'redfishsetupid', 'biosconfigid',
+            'unmanaged_bmc_users'} <= set(row)
+    assert node_flags('heir') == (False, False)
 
 
 def test_a_new_group_does_not_deviate_on_ipxe_kernel(db):

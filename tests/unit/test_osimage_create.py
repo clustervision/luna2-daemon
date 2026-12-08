@@ -300,7 +300,7 @@ def test_the_default_plugin_hands_the_builder_the_record_and_the_stream(monkeypa
     import plugins.osimage.operations.create.default as plugin_module
     sent = {}
 
-    def fake_submit(path=None, payload=None):
+    def fake_submit(path=None, payload=None, refusal=None):
         sent.update(path=path, payload=payload)
         return {'accepted': True}
 

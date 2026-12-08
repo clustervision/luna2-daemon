@@ -210,9 +210,25 @@ def notify_many(changes: list = None) -> bool:
     return False
 
 
-def submit(path: str = None, payload: dict = None) -> dict:
+def _reason(answer) -> str:
+    """
+    What trixd said was wrong: the message of its own errors, or the fields it refused.
+    Empty for any other body, a route trixd does not have among them.
+    """
+    try:
+        body = answer.json()
+        if body.get('message'):
+            return str(body['message'])
+        return '; '.join(f"{'.'.join(str(part) for part in field.get('loc', []))}: "
+                         f"{field.get('msg')}" for field in body.get('detail'))
+    except Exception:
+        return ''
+
+
+def submit(path: str = None, payload: dict = None, refusal: dict = None) -> dict:
     """
     Hand trixd a job and return what it answered, or None when it would not take it.
+    A caller that passes refusal finds the code and the reason of a refusal in it.
 
     notify's terms, with the answer kept: the same token refresh, the same timeout and the
     same refusal to raise. A caller that acts on what came back needs the body, and needs
@@ -240,6 +256,8 @@ def submit(path: str = None, payload: dict = None) -> dict:
         if answer.status_code >= 400:
             logger.error(f"trixd answered {answer.status_code} for a job at {path}: "
                          f"{answer.text[:200]}")
+            if refusal is not None:
+                refusal.update(code=answer.status_code, reason=_reason(answer))
             return None
         try:
             return answer.json() or {}

@@ -141,8 +141,9 @@ daemon core:
 
 ## Configuration
 
-The daemon reads two files from `daemon/config/`. The copies in this repository are
-examples.
+The daemon reads two files from `daemon/config/`. This repository carries `bootstrap.ini`
+as an example, and `luna.ini.example` and `gunicorn.py.example` for `luna.ini` and the
+Gunicorn configuration. Installing the package does not create `luna.ini` or `gunicorn.py`.
 
 ### luna.ini
 
@@ -197,7 +198,9 @@ The daemon needs:
   repository (`pip wheel .`), or take it from the TrinityX package repository; it is not on
   PyPI.
 - The daemon at `/trinity/local/luna/daemon`; this path is fixed in the code.
-- A `luna.ini`, and a `bootstrap.ini` for the first start (see Configuration above).
+- A `luna.ini` and a `gunicorn.py` in `daemon/config/`: copy `luna.ini.example` and
+  `gunicorn.py.example` there under those names and edit them. And a `bootstrap.ini` for the
+  first start (see Configuration above).
 - A service that runs `gunicorn --config /trinity/local/luna/daemon/config/gunicorn.py luna:daemon`
   from that directory. It listens on port 7050, IPv4 and IPv6.
 

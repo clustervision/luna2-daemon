@@ -67,7 +67,8 @@ class Plugin():
         if trixd_submit is None:
             return False, (f"no builder for osimage {name}: this controller has no trix-daemon "
                            f"addon, so there is nothing to build the image"), 'accepted'
-        answer = trixd_submit(path=BUILDER_PATH, payload={
+        refusal = {}
+        answer = trixd_submit(path=BUILDER_PATH, refusal=refusal, payload={
             'image': name,
             'architecture': architecture,
             'distribution': distribution,
@@ -75,10 +76,14 @@ class Plugin():
             'path': path,
             'request_id': request_id,
         })
+        if answer is None and refusal.get('reason'):
+            # The builder's own reason is the only place the operator learns what to change.
+            return False, (f"the builder refused the build of osimage {name}: "
+                           f"{refusal['reason']}"), 'accepted'
         if answer is None:
-            # Refused, unreachable, or no such builder. Saying so is the whole job here: the
-            # caller ends the stream on it, where a quiet success leaves the operator polling
-            # a build that nobody is doing.
+            # Unreachable, no such builder, or a refusal without a reason. Saying so is the
+            # whole job here: the caller ends the stream on it, where a quiet success leaves
+            # the operator polling a build that nobody is doing.
             return False, (f"the builder did not take the build of osimage {name}. is the "
                            f"trix-daemon running beside this controller, with its osimage "
                            f"plugin enabled?"), 'accepted'

@@ -6,6 +6,8 @@ include daemon/*
 include daemon/base/*
 include daemon/common/*
 include daemon/config/*
+include daemon/config/luna.ini.example
+include daemon/config/gunicorn.py.example
 include daemon/config/third-party/*
 include daemon/files/*
 include daemon/log/*

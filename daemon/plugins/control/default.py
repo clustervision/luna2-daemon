@@ -125,7 +125,7 @@ class Plugin():
         This method will be used to get sel logs from device.
         """
         try:
-            return self.execute(device, 'sel', 'elist', username, password)
+            return self.execute(device, 'sel', 'elist', username, password, newlines=newlines)
         except Exception as exp:
             return False, f"{exp}"
         return True, "success"

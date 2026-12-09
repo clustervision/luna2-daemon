@@ -230,13 +230,15 @@ def _requirement(kwargs, requires=None):
 
 def provision_token_required(function=None, *, node_in_payload=None, only=None, requires=None):
     """
-    Input - Token
-    Process - Accept an admin token, or a node-scoped provision token whose
-    'node' claim matches the node in the request: the node/name path segment
-    by default, or the payload field named by node_in_payload where the path
-    names something else (an importer, say). `only` restricts a provision
-    token to the named values of the route's name segment; an admin token is
-    never restricted.
+    Input - Token; optionally node_in_payload, only, and requires as for
+            token_required.
+    Process - A user token goes through the same access check as in
+    token_required. A node-scoped provision token must carry the 'node' claim
+    of the node in the request: the node/name path segment by default, or the
+    payload field named by node_in_payload where the path names something
+    else (an importer, say). `only` restricts a provision token to the named
+    values of the route's name segment. Its body may not set the access
+    columns.
     Output - Success or Failure.
     """
     def wrap(function):

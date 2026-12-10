@@ -17,6 +17,17 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>
 
+# ==========================================================================
+# DEPRECATED - the trix-daemon (trixd) does this now.
+#
+# trixd's directory plugin serves the same users from the same 389ds,
+# through /api/v1/directory/users.
+#
+# Both are live for the whole transition period and act on the same directory,
+# so either may be used; anything new should call trixd. This file and its
+# routes are removed under TRIX-2278, and not before November 2027.
+# ==========================================================================
+
 """
 This is a entry file for osuser configurations.
 @token_required wrapper Method is used to Validate the token.

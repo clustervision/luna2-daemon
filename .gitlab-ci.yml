@@ -19,7 +19,8 @@ include:
       RPM_SUMMARY: "Luna 2 daemon"
       # Where the stack and its users have always found the daemon.
       RPM_LINKS: "/trinity/local/luna/daemon=daemon"
-      # The installation writes these for its own cluster: a package update must not put ours back.
-      RPM_EXCLUDE: "daemon/config/luna.ini daemon/config/bootstrap.ini daemon/config/gunicorn.py"
+      # The installation writes this for its own cluster, and a daemon that finds it beside an
+      # empty database builds a cluster from it: a package update must not put ours there.
+      RPM_EXCLUDE: "daemon/config/bootstrap.ini"
       RPM_SERVICE: "luna2-daemon"
       RPM_CHECK: "/trinity/local/python/bin/python3 -c 'import daemon'"

@@ -278,9 +278,12 @@ def config_osimage_delete(name=None):
     Process - Delete the OS Image.
     Output - Success or Failure.
     """
-    status, response = Journal().add_request(function="OSImage.delete_osimage",object=name)
+    # refused here before the journal, so a delete this controller refuses is not replayed on the other
+    status, response = OSImage().delete_osimage(name, check_only=True)
     if status is True:
-        status, response = OSImage().delete_osimage(name)
+        status, response = Journal().add_request(function="OSImage.delete_osimage",object=name)
+        if status is True:
+            status, response = OSImage().delete_osimage(name)
     access_code=Helper().get_access_code(status,response)
     response = {'message': response}
     return response, access_code

@@ -526,9 +526,10 @@ class OSImage():
         return status, response
 
 
-    def delete_osimage(self, name=None, keep_path=False):
+    def delete_osimage(self, name=None, keep_path=False, check_only=False):
         """
-        This method will delete a osimage.
+        This method will delete a osimage. With check_only it changes nothing and only
+        answers whether this controller would refuse the delete.
         """
         filesystem_plugin = 'default'
         if 'IMAGE_FILESYSTEM' in CONSTANT['PLUGINS'] and CONSTANT['PLUGINS']['IMAGE_FILESYSTEM']:
@@ -552,6 +553,33 @@ class OSImage():
             return False, response
 
         image = Database().get_record(table='osimage', where=f"name = '{name}'")
+        osimage_path = None
+        if image and not keep_path:
+            osimage_path = image[0]['path']
+            if (not image[0]['path']):
+                os_image_plugin=Helper().plugin_load(self.osimage_plugins,
+                                       'osimage/filesystem',filesystem_plugin)
+                try:
+                    ret, data = os_image_plugin().getpath(image_directory=self.image_directory, osimage=name)
+                    if ret is True:
+                        osimage_path = data
+                except Exception as exp:
+                    self.logger.error(f"Plugin exception in getpath: {exp}")
+            # Before anything is queued: a tree with a mount below it is refused, and a free
+            # tree is moved aside so the delayed delete cannot reach a rebuild of the same path.
+            if osimage_path and len(osimage_path) > 2 and osimage_path.startswith('/') and os.path.exists(osimage_path):
+                try:
+                    targets = OsImager._mount_targets_below(osimage_path)
+                    if targets:
+                        return False, f"Invalid request: osimage {name} not removed: still mounted below {osimage_path}: {', '.join(targets)}"
+                    if not check_only:
+                        removed_path = f"{osimage_path.rstrip('/')}.removed-{int(time())}"
+                        os.rename(osimage_path, removed_path)
+                        osimage_path = removed_path
+                except (RuntimeError, OSError) as exp:
+                    return False, f"Invalid request: osimage {name} not removed: {exp}"
+        if check_only:
+            return True, f"osimage {name} can be removed"
         if image:
             for item in ['kernelfile','initrdfile','imagefile']:
                 if image[0][item]:
@@ -560,20 +588,9 @@ class OSImage():
             if image[0]['imagefile']:
                 queue_id,queue_response = Queue().add_task_to_queue(task='cleanup_old_provisioning', param=image[0]['imagefile'],
                                                                     subsystem='housekeeper', request_id='__image_delete__', when='1h')
-            if not keep_path:
-                osimage_path = image[0]['path']
-                if (not image[0]['path']):
-                    os_image_plugin=Helper().plugin_load(self.osimage_plugins,
-                                           'osimage/filesystem',filesystem_plugin)
-                    try:
-                        ret, data = os_image_plugin().getpath(image_directory=self.image_directory, osimage=name)
-                        if ret is True:
-                            osimage_path = data
-                    except Exception as exp:
-                        self.logger.error(f"Plugin exception in getpath: {exp}")
-                if osimage_path:
-                    queue_id,queue_response = Queue().add_task_to_queue(task='remove_osimage_path', param=osimage_path,
-                                                                        subsystem='housekeeper', request_id='__image_delete__')
+            if osimage_path:
+                queue_id,queue_response = Queue().add_task_to_queue(task='remove_osimage_path', param=osimage_path,
+                                                                    subsystem='housekeeper', request_id='__image_delete__')
         tag_details = Database().get_record_join(
             ['osimagetag.id as tagid','osimagetag.*','osimage.id as osimageid'],
             ['osimagetag.osimageid=osimage.id'],

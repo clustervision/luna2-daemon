@@ -460,3 +460,95 @@ def test_the_housekeeper_deletes_an_image_path_only_through_the_guarded_remover(
     case = source.split("case 'remove_osimage_path':")[1].split('case ')[0]
     assert 'remove_image_path(' in case
     assert 'rmtree' not in case
+
+
+@pytest.fixture
+def image(db, tmp_path):
+    """An osimage record whose tree exists on disk, with the tables its removal reads."""
+    from utils.dbstructure import DBStructure
+    for table in ['osimage', 'osimagetag', 'node', 'group', 'hash']:
+        db.create(table, DBStructure().get_database_table_structure(table))
+    tree = tmp_path / 'img'
+    (tree / 'etc').mkdir(parents=True)
+    db.insert('osimage', Helper().make_rows({'name': 'img', 'path': str(tree), 'kernelfile': 'img-vmlinuz'}))
+    return tree
+
+
+def test_delete_osimage_refuses_a_tree_with_a_mount_below_it(db, image, monkeypatch):
+    """A delayed delete would walk through the mount, so nothing is queued and all stays."""
+    from base.osimage import OSImage
+    from utils.osimage import OsImage
+    monkeypatch.setattr(OsImage, '_mount_targets_below',
+                        staticmethod(lambda _path: [f"{image}/sys/efi", f"{image}/proc"]))
+
+    ok, message = OSImage().delete_osimage('img')
+
+    assert ok is False
+    assert message == (f"Invalid request: osimage img not removed: still mounted below {image}: "
+                       f"{image}/sys/efi, {image}/proc")
+    assert not db.get_record(table='queue'), "nothing may be queued on a refusal"
+    assert db.get_record(table='osimage', where="name='img'"), "the record stays"
+    assert (image / 'etc').is_dir(), "the tree stays where it was"
+
+
+def test_delete_osimage_moves_the_tree_aside_and_queues_the_moved_path(db, image, monkeypatch):
+    """The original path is free when the call returns; the delayed delete gets the moved tree."""
+    from base.osimage import OSImage
+    from utils.osimage import OsImage
+    monkeypatch.setattr(OsImage, '_mount_targets_below', staticmethod(lambda _path: []))
+    monkeypatch.setattr('base.osimage.time', lambda: 1700000000)
+
+    ok, message = OSImage().delete_osimage('img')
+
+    assert ok is True, message
+    assert not image.exists(), "the original path must be free at once"
+    assert (image.parent / 'img.removed-1700000000' / 'etc').is_dir()
+    queued = db.get_record(table='queue', where="task='remove_osimage_path'")
+    assert [row['param'] for row in queued] == [f"{image}.removed-1700000000"]
+    assert not db.get_record(table='osimage', where="name='img'")
+
+
+def _delete_route(monkeypatch):
+    """The delete route without its token and name decorators, and what it sent to the journal."""
+    import routes.config_osimage as routes
+    journalled = []
+
+    class Journal:
+        def add_request(self, **request):
+            journalled.append(request)
+            return True, 'request added to journal'
+
+    monkeypatch.setattr(routes, 'Journal', Journal)
+    route = routes.config_osimage_delete
+    while hasattr(route, '__wrapped__'):
+        route = route.__wrapped__
+    return route, journalled
+
+
+def test_a_delete_refused_here_is_not_sent_to_the_other_controller(db, image, monkeypatch):
+    """The other controller has its own mount table and would carry out what this one refused."""
+    from utils.osimage import OsImage
+    monkeypatch.setattr(OsImage, '_mount_targets_below', staticmethod(lambda _path: [f"{image}/proc"]))
+    route, journalled = _delete_route(monkeypatch)
+
+    response, code = route(name='img')
+
+    assert journalled == [], "a refused delete must not reach the journal"
+    assert code == 400 and 'still mounted below' in response['message']
+    assert db.get_record(table='osimage', where="name='img'") and (image / 'etc').is_dir()
+
+
+def test_a_delete_that_passes_the_check_is_journalled_once_and_carried_out(db, image, monkeypatch):
+    """The check before the journal must not move the tree itself."""
+    from utils.osimage import OsImage
+    monkeypatch.setattr(OsImage, '_mount_targets_below', staticmethod(lambda _path: []))
+    monkeypatch.setattr('base.osimage.time', lambda: 1700000000)
+    route, journalled = _delete_route(monkeypatch)
+
+    response, code = route(name='img')
+
+    assert code == 204, response
+    assert journalled == [{'function': 'OSImage.delete_osimage', 'object': 'img'}]
+    queued = db.get_record(table='queue', where="task='remove_osimage_path'")
+    assert [row['param'] for row in queued] == [f"{image}.removed-1700000000"]
+    assert not image.exists() and not db.get_record(table='osimage', where="name='img'")

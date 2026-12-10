@@ -24,7 +24,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEARCHED = ('daemon', 'tests')
-SUFFIXES = ('.py', '.cfg', '.ini', '.templ', '.sh', '.j2')
+SUFFIXES = ('.py', '.cfg', '.ini', '.templ', '.sh', '.j2', '.example')
 
 # This file necessarily contains the words it looks for.
 EXEMPT = {os.path.abspath(__file__)}

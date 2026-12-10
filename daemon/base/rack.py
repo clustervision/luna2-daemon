@@ -191,7 +191,8 @@ class Rack():
             if update:
                 where = [{"column": "id", "value": rackid}]
                 row = Helper().make_rows(data)
-                Database().update('rack', row, where)
+                if not Database().update('rack', row, where):
+                    return False, f"Invalid request: could not update rack {name}, is the name {data['name']} already in use?"
             elif create:
                 row = Helper().make_rows(data)
                 rackid = Database().insert('rack', Access().created_row('rack', row))
@@ -388,6 +389,8 @@ class Rack():
                     if item in device:
                         device_data[item] = device[item]
                            
+                if create:
+                    device_type = device['type']
                 if 'height' in device_data and str(device_data['height']) == '0' and device_type != 'otherdevices':
                     return False, f"Invalid request: {device['name']} is not allowed to have 0 height"
 

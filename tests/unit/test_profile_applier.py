@@ -59,6 +59,13 @@ def _run(tmp_path, payload, env=None):
     bundle = tmp_path / 'bundle'
     bundle.mkdir(exist_ok=True)
     (bundle / 'payload.json').write_text(json.dumps(payload))
+    # a stub systemctl first on PATH: the real one would restart services on the test host
+    stub = tmp_path / 'bin'
+    stub.mkdir(exist_ok=True)
+    (stub / 'systemctl').write_text('#!/bin/sh\nexit 0\n')
+    (stub / 'systemctl').chmod(0o755)
+    env = dict(os.environ if env is None else env)
+    env['PATH'] = f"{stub}{os.pathsep}{env.get('PATH', '')}"
     result = subprocess.run([NODE_PYTHON, str(local), str(bundle)],
                             capture_output=True, text=True, timeout=60, env=env)
     return result.returncode, result.stdout

@@ -578,6 +578,9 @@ class OSImage():
                         osimage_path = removed_path
                 except (RuntimeError, OSError) as exp:
                     return False, f"Invalid request: osimage {name} not removed: {exp}"
+            else:
+                # nothing was moved aside, so there is no tree for the delayed delete
+                osimage_path = None
         if check_only:
             return True, f"osimage {name} can be removed"
         if image:

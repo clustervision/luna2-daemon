@@ -359,6 +359,7 @@ def test_mount_targets_below_are_deepest_first(tmp_path, monkeypatch):
         {'target': f'{image}/sys/firmware/efi/efivars'},
         {'target': f'{image}/dev'},
         {'target': '/unrelated'},
+        {'target': f'{image}2/proc'},
     ]}
 
     def run(command, **_kwargs):
@@ -372,6 +373,7 @@ def test_mount_targets_below_are_deepest_first(tmp_path, monkeypatch):
     assert targets[0] == f"{image}/sys/firmware/efi/efivars"
     assert targets.count(f"{image}/dev") == 2
     assert '/unrelated' not in targets
+    assert f"{image}2/proc" not in targets, "a sibling that only shares the prefix is not below"
 
 
 def test_cleanup_image_mounts_lazy_unmounts_until_empty(db, tmp_path, monkeypatch):
@@ -506,6 +508,54 @@ def test_delete_osimage_moves_the_tree_aside_and_queues_the_moved_path(db, image
     queued = db.get_record(table='queue', where="task='remove_osimage_path'")
     assert [row['param'] for row in queued] == [f"{image}.removed-1700000000"]
     assert not db.get_record(table='osimage', where="name='img'")
+
+
+@pytest.mark.parametrize('case', ['missing', 'relative', 'too short'])
+def test_delete_osimage_queues_no_tree_removal_when_nothing_was_moved_aside(db, image, monkeypatch, case):
+    """Only a moved tree is queued: by the delayed delete the original path may be a rebuild."""
+    from base.osimage import OSImage
+    from utils.osimage import OsImage
+    monkeypatch.chdir(image.parent)
+    path = {'missing': f"{image}-gone", 'relative': image.name, 'too short': '//'}[case]
+    db.insert('osimage', Helper().make_rows({'name': 'other', 'path': path}))
+    checked, renamed = [], []
+    monkeypatch.setattr(OsImage, '_mount_targets_below', staticmethod(lambda path: checked.append(path) or []))
+    monkeypatch.setattr(os, 'rename', lambda *paths: renamed.append(paths))
+
+    ok, message = OSImage().delete_osimage('other')
+
+    assert ok is True, message
+    assert checked == [] and renamed == [], "a path that is not an existing absolute tree is left alone"
+    assert not db.get_record(table='queue', where="task='remove_osimage_path'")
+    assert not db.get_record(table='osimage', where="name='other'")
+    assert (image / 'etc').is_dir()
+
+
+@pytest.mark.parametrize('failing', ['findmnt', 'rename'])
+def test_delete_osimage_refuses_when_the_mount_check_or_the_move_fails(db, image, monkeypatch, failing):
+    """Neither failure may delete unchecked, nor raise: a raise would halt the journal replay."""
+    from base.osimage import OSImage
+    from utils.osimage import OsImage
+    error = {'findmnt': RuntimeError('findmnt failed'),
+             'rename': OSError(39, 'Directory not empty')}[failing]
+
+    def fail(*_args):
+        raise error
+
+    monkeypatch.setattr(OsImage, '_mount_targets_below',
+                        staticmethod(fail if failing == 'findmnt' else lambda _path: []))
+    if failing == 'rename':
+        monkeypatch.setattr(os, 'rename', fail)
+
+    try:
+        result = OSImage().delete_osimage('img')
+    except (RuntimeError, OSError) as exp:
+        result = exp
+
+    assert result == (False, f"Invalid request: osimage img not removed: {error}")
+    assert not db.get_record(table='queue'), "nothing may be queued on a refusal"
+    assert db.get_record(table='osimage', where="name='img'"), "the record stays"
+    assert (image / 'etc').is_dir(), "the tree stays where it was"
 
 
 def _delete_route(monkeypatch):

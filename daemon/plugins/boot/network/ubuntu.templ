@@ -1,4 +1,9 @@
+{%- if LUNA_INTERFACES[interface]['vlan_parent'] and not LUNA_INTERFACES[interface]['split_from'] %}
+{#- netplan reads its files in name order and refuses a vlan it meets before its link #}
+#FILE ${rootmnt}/etc/netplan/${parent_name}_vlan_${interface_name}_config.yaml
+{%- else %}
 #FILE ${rootmnt}/etc/netplan/${interface_name}_config.yaml
+{%- endif %}
 
 {%- if LUNA_INTERFACES[interface]['type'] != 'slave' and not LUNA_INTERFACES[interface]['split_from'] %}
 network:
@@ -51,7 +56,7 @@ $(printf '%s\n' {%- for temp_slave in LUNA_INTERFACES[interface]['bond_slaves'] 
       parameters:
         mode: {{ bond_modes.get(LUNA_INTERFACES[interface]['bond_mode'], LUNA_INTERFACES[interface]['bond_mode']) }}
         mii-monitor-interval: 100
-{%- else %}
+{%- elif not LUNA_INTERFACES[interface]['vlan_parent'] %}
   ethernets:
     ${interface_name}:
     {%- if not LUNA_INTERFACES[interface]['ipaddress_ipv6'] %}
@@ -67,6 +72,9 @@ $(printf '%s\n' {%- for temp_slave in LUNA_INTERFACES[interface]['bond_slaves'] 
       id: {{ LUNA_INTERFACES[interface]['vlanid'] }}
   {%- if LUNA_INTERFACES[interface]['vlan_parent'] %}
       link: ${parent_name}
+    {%- if LUNA_INTERFACES[interface]['mtu'] %}
+      mtu: {{ LUNA_INTERFACES[interface]['mtu'] }}
+    {%- endif %}
   {%- else %}
       link: ${interface_name}
   {%- endif %}

@@ -16,6 +16,7 @@ node would write, per interface, through the install script's own heredocs.
 import inspect
 import os
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -311,3 +312,83 @@ def test_untagged_and_tagged_on_two_networks(db, distribution, osrelease, kind):
         assert 'address1=10.141.0.1/16' in parent['ipv4'] and 'vlan' not in parent
         assert 'address1=10.142.0.1/16' in tagged['ipv4'] and 'id=500' in tagged['vlan']
         assert 'parent_name=prime01' in shell_for(files[''][1], 'second02')
+
+
+VLAN_SORTS_BEFORE_PARENT = {
+    'bond': [({'interface': 'bond0', 'vlanid': '100', 'bond_mode': '802.3ad', 'bond_slaves': 'ens1,ens2'},
+              '10.141.0.11'),
+             ({'interface': 'bond0.200', 'vlanid': '200', 'vlan_parent': 'bond0', 'mtu': '1400'}, '10.142.0.11')],
+    'nic': [({'interface': 'eth1'}, '10.141.0.10'),
+            ({'interface': 'eth1.200', 'vlanid': '200', 'vlan_parent': 'eth1'}, '10.142.0.11')],
+    'bootif': [({'interface': 'BOOTIF'}, '10.141.0.8'),
+               ({'interface': 'a-vlan', 'vlanid': '10', 'vlan_parent': 'BOOTIF'}, '10.142.0.11')],
+}
+NETPLAN_LAYOUTS = {
+    'plain nic': [({'interface': 'eth1'}, '10.141.0.5')],
+    'bond': [({'interface': 'bond0', 'bond_mode': '802.3ad', 'bond_slaves': 'ens1,ens2'}, '10.141.0.5')],
+    'bond self vlan': BOND_SELF_VLAN, 'bond self vlan by name': BOND_SELF_VLAN_BY_NAME,
+    'nic self vlan': NIC_SELF_VLAN, 'bare bond and vlan': BARE_BOND_AND_VLAN, 'long nic vlan': LONG_NIC_VLAN,
+    'bootif bond': BOOTIF_BOND, 'bootif bond vlan': BOOTIF_BOND_VLAN,
+    **{f'untagged and tagged {kind}': layout for kind, layout in UNTAGGED_AND_TAGGED.items()},
+    **{f'two networks {kind}': layout for kind, layout in TWO_NETWORKS.items()},
+    **{f'vlan sorts before parent {kind}': layout for kind, layout in VLAN_SORTS_BEFORE_PARENT.items()},
+}
+NODE_TOOLS = r"""
+update_status() { :; }; config_hostname() { :; }; chown() { :; }
+get_interface_by_mac() { case "$2" in aa:bb:cc:dd:ee:01) echo eth1;; aa:bb:cc:dd:ee:02) echo enp175s0f0np0;; *) echo "$1";; esac; }
+LUNA_BOOTIF=ens1; LUNA_BOOTPROTO=static; rootmnt=$1; mkdir -p $rootmnt/etc/netplan $rootmnt/lunatmp
+"""
+NETPLAN_GENERATE = os.environ.get('NETPLAN_GENERATE') or next(
+    (path for path in ('/usr/libexec/netplan/generate', '/lib/netplan/generate') if os.path.exists(path)), None)
+
+
+def written_netplan(root):
+    """
+    What the install script's own change_net leaves in etc/netplan under root, as
+    {file name: network document} in the order netplan reads them; only the node's
+    tools are stood in for.
+    """
+    script = rendered_files('ubuntu', '24')[''][1]
+    change_net = re.search(r'^function change_net \{\n.*?^\}\n', script, re.S | re.M).group(0)
+    change_net = change_net.replace('/lunatmp/', '$rootmnt/lunatmp/')
+    change_net = re.sub(r'\$\(cat /sys/class/net/[^)]*\)', '02:00:00:00:00:01', change_net)
+    subprocess.run(['bash', '-c', NODE_TOOLS + change_net + '\nchange_net', 'sh', str(root)],
+                   check=True, capture_output=True)
+    directory = os.path.join(root, 'etc', 'netplan')
+    documents = {}
+    for name in sorted(os.listdir(directory)):
+        with open(os.path.join(directory, name), encoding='utf-8') as file:
+            documents[name] = (yaml.safe_load(file) or {}).get('network', {})
+    return documents
+
+
+@pytest.mark.parametrize('layout', NETPLAN_LAYOUTS)
+def test_netplan_defines_each_device_once_and_a_link_before_its_vlan(db, tmp_path, layout):
+    """netplan reads its files in name order: a device has one type, and a vlan's link is defined by then."""
+    seed(db, 'ubuntu', '24', NETPLAN_LAYOUTS[layout])
+    kinds, vlans = {}, 0
+    for name, network in written_netplan(tmp_path).items():
+        for kind in ('ethernets', 'bonds', 'vlans'):
+            for device in network.get(kind) or {}:
+                assert kinds.setdefault(device, kind) == kind, f'{name}: {device} is already one of the {kinds[device]}'
+        for device, vlan in (network.get('vlans') or {}).items():
+            assert vlan['link'] in kinds, f"{name}: {device} links to {vlan['link']}, which no file so far defines"
+            vlans += 1
+    assert vlans == sum(1 for columns, _ in NETPLAN_LAYOUTS[layout] if columns.get('vlanid'))
+
+
+@pytest.mark.skipif(not NETPLAN_GENERATE, reason='no netplan generator on this host; point NETPLAN_GENERATE at one')
+@pytest.mark.parametrize('layout', NETPLAN_LAYOUTS)
+def test_netplan_generate_accepts_the_files_and_keeps_what_was_asked(db, tmp_path, layout):
+    """netplan's own generator is the judge: its units carry every address, each vlan on its parent, and the mtu."""
+    seed(db, 'ubuntu', '24', NETPLAN_LAYOUTS[layout])
+    written_netplan(tmp_path)
+    shutil.rmtree(tmp_path / 'lunatmp')
+    result = subprocess.run(NETPLAN_GENERATE.split() + ['--root-dir', str(tmp_path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    units = ''.join(unit.read_text() for unit in sorted((tmp_path / 'run/systemd/network').glob('*')))
+    for columns, ipaddress in NETPLAN_LAYOUTS[layout]:
+        assert not ipaddress or f'Address={ipaddress}/16\n' in units
+        if columns.get('vlan_parent') and columns['vlan_parent'] != columns['interface']:
+            assert f"VLAN={columns['interface']}\n" in units
+            assert not columns.get('mtu') or f"MTUBytes={columns['mtu']}\n" in units

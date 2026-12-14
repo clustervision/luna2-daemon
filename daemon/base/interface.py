@@ -381,6 +381,14 @@ class Interface():
                         # roll back
                         self.delete_node_interface(nodeid=nodeid, interface=interface_name)
                     elif result and (moved or new_interface_name or macaddress is not None):
+                        # dhcp and dns render the addressing and the macaddress, not the name
+                        if moved or macaddress is not None:
+                            Queue().add_task_to_queue(task='restart', param='dhcp',
+                                                      subsystem='housekeeper', request_id='__node_interface_post__')
+                            Queue().add_task_to_queue(task='restart', param='dhcp6',
+                                                      subsystem='housekeeper', request_id='__node_interface_post__')
+                            Queue().add_task_to_queue(task='reload', param='dns',
+                                                      subsystem='housekeeper', request_id='__node_interface_post__')
                         row = existing[0] if existing else {}
                         hook_node = row.get('name')
                         if not hook_node:

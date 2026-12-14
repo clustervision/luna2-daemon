@@ -33,6 +33,7 @@ import os
 import re
 import signal
 from time import sleep, time
+from datetime import datetime
 from os import getpid, path
 from random import randint
 from base64 import b64decode, b64encode
@@ -102,6 +103,7 @@ class OSImage():
                     except Exception as exp:
                         self.logger.error(f"Plugin exception in getpath: {exp}")
 
+                record['lastpacked'] = self.last_packed(record['imagefile'])
                 for item in ['imagefile','kernelfile','initrdfile']:
                     if (record[item] is not None) and (not os.path.isfile(self.files_path+'/'+record[item])):
                         record[item]='!!'+record[item]+'!!'
@@ -145,6 +147,7 @@ class OSImage():
                 except Exception as exp:
                     self.logger.error(f"Plugin exception in getpath: {exp}")
 
+            record['lastpacked'] = self.last_packed(record['imagefile'])
             for item in ['imagefile','kernelfile','initrdfile']:
                 if (record[item] is not None) and (not os.path.isfile(self.files_path+'/'+record[item])):
                     record[item]='!!'+record[item]+'!!'
@@ -281,6 +284,19 @@ class OSImage():
         if path.isdir(full):
             return ''
         return f'; warning: path {full} does not exist on this controller'
+
+    def last_packed(self, imagefile=None):
+        """
+        The pack time is the epoch the image plugins put in the archive name. Ten digits,
+        so a name set by hand such as compute-1.tar.bz2 does not read as 1970. Shown in the
+        controller's local time.
+        """
+        if not imagefile:
+            return 'Never'
+        epoch = re.search(r'-(\d{10})\.tar\.bz2$', imagefile)
+        if not epoch:
+            return None
+        return datetime.fromtimestamp(int(epoch.group(1))).strftime('%Y-%m-%d %H:%M:%S')
 
     @body_checked('osimage')
     def update_osimage(self, name=None, request_data=None):

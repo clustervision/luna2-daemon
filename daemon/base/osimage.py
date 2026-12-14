@@ -84,6 +84,9 @@ class OSImage():
         if all_records:
             status = True
             response = {'config': {self.table: {} }}
+            # ordered so that the newest row wins where a file has more than one
+            hashes = Database().get_record(table='hash', where="object='osimage'", orderby='created')
+            packed = {row['file']: row['created'] for row in hashes or []}
             for record in all_records:
                 record_id = record['id']
                 del record['id']
@@ -102,6 +105,7 @@ class OSImage():
                     except Exception as exp:
                         self.logger.error(f"Plugin exception in getpath: {exp}")
 
+                record['lastpacked'] = self.last_packed(record['imagefile'], packed.get(record['imagefile']))
                 for item in ['imagefile','kernelfile','initrdfile']:
                     if (record[item] is not None) and (not os.path.isfile(self.files_path+'/'+record[item])):
                         record[item]='!!'+record[item]+'!!'
@@ -145,6 +149,10 @@ class OSImage():
                 except Exception as exp:
                     self.logger.error(f"Plugin exception in getpath: {exp}")
 
+            # by file: after a rename the row still carries the old image name
+            packed = Database().get_record(table='hash', orderby='created',
+                                           where=f"object='osimage' AND file='{record['imagefile']}'")
+            record['lastpacked'] = self.last_packed(record['imagefile'], packed[-1]['created'] if packed else None)
             for item in ['imagefile','kernelfile','initrdfile']:
                 if (record[item] is not None) and (not os.path.isfile(self.files_path+'/'+record[item])):
                     record[item]='!!'+record[item]+'!!'
@@ -282,6 +290,15 @@ class OSImage():
             return ''
         return f'; warning: path {full} does not exist on this controller'
 
+    def last_packed(self, imagefile=None, created=None):
+        """
+        When this controller recorded the checksum of the image archive, which ends a pack.
+        A plugin is free to name the archive, so nothing is read from the file name.
+        """
+        if not imagefile:
+            return 'never'
+        return created or 'incomplete'
+
     @body_checked('osimage')
     def update_osimage(self, name=None, request_data=None):
         """
@@ -341,6 +358,8 @@ class OSImage():
 
             if 'tag' in data:
                 del data['tag']
+            if 'lastpacked' in data:
+                del data['lastpacked']
 
             osimage_columns = Database().get_columns('osimage')
             column_check = Helper().compare_list(data, osimage_columns)
@@ -431,6 +450,8 @@ class OSImage():
             if 'tag' in data and data['tag']:
                 tag = data['tag']
                 del data['tag']
+            if 'lastpacked' in data:
+                del data['lastpacked']
             image = Database().get_record(table='osimage', where=f"name = '{name}'")
             if image:
                 if 'newosimage' in data:

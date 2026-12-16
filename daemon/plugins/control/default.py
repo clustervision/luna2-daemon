@@ -105,7 +105,8 @@ class Plugin():
         This method will be used to get identify device.
         """
         try:
-            return self.execute(device, 'chassis', 'noidentify', username, password)
+            # ipmitool has no noidentify; an identify interval of 0 switches the LED off
+            return self.execute(device, 'chassis', 'identify 0', username, password)
         except Exception as exp:
             return False, f"{exp}"
         return True, "success"

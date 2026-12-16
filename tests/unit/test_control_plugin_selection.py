@@ -289,6 +289,29 @@ def test_every_shipped_control_plugin_answers_the_whole_contract():
         assert not missing, f'plugins/control/{name}.py does not implement {missing}'
 
 
+@pytest.mark.parametrize('method,subcommand', [
+    ('identify', 'chassis identify'),
+    ('no_identify', 'chassis identify 0'),
+])
+def test_the_ipmitool_plugin_sends_an_identify_subcommand_ipmitool_has(monkeypatch, method, subcommand):
+    """
+    ipmitool has one identify subcommand and takes the LED state as its interval:
+    none is its default period, 0 is off. Any other word is refused by ipmitool
+    itself, before the board is asked.
+    """
+    from plugins.control.default import Plugin
+    seen = {}
+
+    def fake_runcommand(self, command, return_exit_code=False, timeout_sec=7200):
+        seen['command'] = command
+        return ([b'Chassis identify interval: off\n'], 0)
+
+    monkeypatch.setattr(Helper, 'runcommand', fake_runcommand)
+    status, _ = getattr(Plugin(), method)(device='bmc', username='u', password='p')
+    assert seen['command'].endswith(f'-H "bmc" {subcommand}')
+    assert status is True
+
+
 # --- the boot/bmc family asks the same question -----------------------------
 
 def test_boot_bmc_asks_for_the_same_path_without_a_generic(inventory):

@@ -98,7 +98,12 @@ class Plugin():
         """
         if trixd_submit is None:
             return False, f"no builder for osimage {name}"
-        answer = trixd_submit(path=CANCEL_PATH.format(name=name))
+        refusal = {}
+        answer = trixd_submit(path=CANCEL_PATH.format(name=name), refusal=refusal)
+        if answer is None and refusal.get('unanswered'):
+            # The builder answers once the build has stopped, which can outlast the wait for it.
+            return True, (f"cancelling the build of osimage {name}; its own output shows "
+                          f"when it has stopped")
         if answer is None:
             return False, f"the builder holds no build of osimage {name}"
         return True, f"cancelled the build of osimage {name}"

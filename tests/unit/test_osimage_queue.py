@@ -85,6 +85,30 @@ def test_pid_liveness_and_reuse(helper):
     assert helper.pid_alive(None) is False
 
 
+# --------------------------------------------------------------- lookup by request
+
+def test_tasks_in_queue_without_a_request_id_answers_as_before(db):
+    """The filters that were there match across requests, oldest row first."""
+    from utils.queue import Queue
+    first = _add(db, request_id='r1', task='clone_n_pack_osimage', param='a:None:b')
+    _add(db, request_id='r2', task='clone_n_pack_osimage', param='a:None:c')
+    assert Queue().tasks_in_queue(task='clone_n_pack_osimage') is True
+    assert Queue().tasks_in_queue(task='clone_n_pack_osimage', details=True)['id'] == first
+    assert Queue().tasks_in_queue(subsystem='osimage', subitem='a:None:c') is True
+    assert Queue().tasks_in_queue(task='clone_osimage') is False
+
+
+def test_tasks_in_queue_narrows_to_a_request_id(db):
+    """With a request id only that request's task matches, not another request's equal task."""
+    from utils.queue import Queue
+    _add(db, request_id='r1', task='clone_n_pack_osimage', param='a:None:b')
+    second = _add(db, request_id='r2', task='clone_n_pack_osimage', param='a:None:c')
+    _add(db, request_id='r3', task='clone_osimage', param='a:None:d')
+    assert Queue().tasks_in_queue(task='clone_n_pack_osimage', request_id='r2', details=True)['id'] == second
+    assert Queue().tasks_in_queue(task='clone_n_pack_osimage', request_id='r3') is False
+    assert Queue().tasks_in_queue(task='clone_n_pack_osimage', request_id='nobody') is False
+
+
 # --------------------------------------------------------------- chain ownership
 
 def test_chain_live_owner(db):

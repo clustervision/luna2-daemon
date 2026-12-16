@@ -37,6 +37,7 @@ import subprocess
 import shutil
 from time import time, sleep
 import re
+from collections import Counter
 from jinja2 import Environment, FileSystemLoader
 from ipaddress import ip_address, ip_network
 from textwrap import dedent
@@ -89,6 +90,26 @@ class Config(object):
             'arm64': 'luna_ipxe_arm64.efi'
         }
 
+
+    def reservation_names(self, nwk, interfaces):
+        """
+        Sets resv_name, the name DHCP and DNS both use, on each node interface row: <node>, or
+        <node>-<interface> for a non-provisioning interface whose node would otherwise appear
+        twice in one DHCP file. Returns the rows that get a reservation.
+        """
+        groups = {group['id']: group['provision_interface'] for group in
+                  Database().get_record(['id', 'provision_interface'], 'group') or []}
+        served = [row for row in interfaces
+                  if nwk['dhcp'] and row['groupid'] in groups and row['macaddress']
+                  and (row['ipaddress_ipv6'] or row['ipaddress'])
+                  and not (nwk['dhcp_nodes_in_pool'] and row['dhcp'])]
+        taken = Counter((row['nodename'], bool(row['ipaddress_ipv6'])) for row in served)
+        for row in interfaces:
+            row['resv_name'] = row['nodename']
+            provision = row['provision_interface'] or groups.get(row['groupid']) or 'BOOTIF'
+            if taken[(row['nodename'], bool(row['ipaddress_ipv6']))] > 1 and row['interface'] != provision:
+                row['resv_name'] += '-' + re.sub('[^a-z0-9]+', '-', row['interface'].lower()).strip('-')
+        return served
 
     def dhcp_reservation_nextserver(self, network_name=None, subnets=None, shared=None, linksel=None):
         """Return next-server/port for a network from normal, shared, or link-selection subnet config."""
@@ -539,7 +560,8 @@ class Config(object):
                     if nwk['ipv6']:
                         config_zones6[nwk['name']] = self.dhcp_zone_config(nwk,'ipv6')
                 node_interface = Database().get_record_join(
-                    ['node.name as nodename', 'node.ipxe_kernel as node_ipxe_kernel',
+                    ['node.name as nodename', 'node.groupid', 'node.provision_interface',
+                     'nodeinterface.interface', 'node.ipxe_kernel as node_ipxe_kernel',
                      'group.ipxe_kernel as group_ipxe_kernel', 'ipaddress.ipaddress',
                      'ipaddress.ipaddress_ipv6', 'nodeinterface.macaddress','ipaddress.dhcp'],
                     ['ipaddress.tablerefid=nodeinterface.id', 'nodeinterface.nodeid=node.id',
@@ -548,6 +570,14 @@ class Config(object):
                 )
                 nwkdomain=nwk['name']
                 if node_interface:
+                    reserved = set()
+                    for interface in self.reservation_names(nwk, node_interface):
+                        name = (interface['resv_name'], bool(interface['ipaddress_ipv6']))
+                        if name in reserved:
+                            self.logger.error(f"[DHCP] node {interface['nodename']} interface "
+                                              f"{interface['interface']} on network {network_name}: the "
+                                              f"reservation name {interface['resv_name']} is already in use")
+                        reserved.add(name)
                     for interface in node_interface:
                         if nwk['dhcp_nodes_in_pool'] and interface['dhcp']:
                             continue
@@ -557,7 +587,7 @@ class Config(object):
                             )
                             if interface['ipaddress_ipv6']:
                                 config_host6={}
-                                config_host6['name']=interface['nodename']
+                                config_host6['name']=interface['resv_name']
                                 config_host6['domain']=nwkdomain
                                 config_host6['ipaddress']=interface['ipaddress_ipv6']
                                 config_host6['macaddress']=interface['macaddress']
@@ -573,7 +603,7 @@ class Config(object):
                                     config_reservations6[nwk['name']].append(config_host6)
                             elif interface['ipaddress']:
                                 config_host={}
-                                config_host['name']=interface['nodename']
+                                config_host['name']=interface['resv_name']
                                 config_host['domain']=nwkdomain
                                 config_host['ipaddress']=interface['ipaddress']
                                 config_host['macaddress']=interface['macaddress']
@@ -1218,13 +1248,18 @@ class Config(object):
                     if controller['ipaddress_ipv6']:
                         controller_ips.append(controller['ipaddress_ipv6'])
             nodes = Database().get_record_join(
-                ['node.name as host', 'ipaddress.ipaddress', 'ipaddress.ipaddress_ipv6',
+                ['node.name as nodename', 'node.groupid', 'node.provision_interface',
+                 'nodeinterface.interface', 'nodeinterface.macaddress',
+                 'ipaddress.ipaddress', 'ipaddress.ipaddress_ipv6',
                   'ipaddress.dhcp', 'network.name as networkname'],
                 ['ipaddress.tablerefid=nodeinterface.id', 'nodeinterface.nodeid=node.id',
                  'network.id=ipaddress.networkid'],
                 ['tableref="nodeinterface"', f"ipaddress.networkid='{network_id}'"]
             )
             if nodes:
+                self.reservation_names(nwk, nodes)
+                for node in nodes:
+                    node['host'] = node['resv_name']
                 mergedlist.append(nodes)
 
             for item in ['otherdevices','switch']:

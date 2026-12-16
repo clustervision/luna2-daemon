@@ -255,9 +255,9 @@ class Queue(object):
             return task[0]
         return False
 
-    def tasks_in_queue(self,subsystem=None,task=None,subitem=None,exactmatch=True,details=False):
+    def tasks_in_queue(self,subsystem=None,task=None,subitem=None,exactmatch=True,details=False,request_id=None):
         where=""
-        task_query, subitem_query, subsystem_query = "", "", ""
+        task_query, subitem_query, subsystem_query, request_query = "", "", "", ""
         if task:
             task_query=f"AND task='{task}'"
         if subitem:
@@ -267,8 +267,10 @@ class Queue(object):
                 subitem_query=f"AND param LIKE '{subitem}%'"
         if subsystem:
             subsystem_query=f"AND subsystem='{subsystem}'"
-        if task_query or subitem_query or subsystem_query:
-            where=f"1=1 {subsystem_query} {task_query} {subitem_query} ORDER BY id ASC LIMIT 1"
+        if request_id:
+            request_query=f"AND request_id='{request_id}'"
+        if task_query or subitem_query or subsystem_query or request_query:
+            where=f"1=1 {subsystem_query} {task_query} {subitem_query} {request_query} ORDER BY id ASC LIMIT 1"
         tasks = Database().get_record(table='queue', where=where)
         if tasks:
             # details answers the oldest matching row, whatever its status, so a caller can follow work it did not start

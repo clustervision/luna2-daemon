@@ -291,15 +291,18 @@ class Journal():
     def queue_target_sync(self,source,payload,request_id=None):
         try:
             target=payload['config']['osimage'][source]['name']
-            self.queue_source_sync(target,request_id)
+            # only the clone that packs leaves the peer something to fetch; without a request id any packing clone would match
+            if request_id and Queue().tasks_in_queue(task='clone_n_pack_osimage',request_id=request_id):
+                self.queue_source_sync(target,request_id)
         except Exception as exp:
             self.logger.error(f"{exp}")
 
     def queue_source_sync_by_node_name(self,name,request_id=None):
         try:
-            _,node_config=Node().get_node(None,name)
-            if node_config and 'config' in node_config and 'node' in node_config['config'] and name in node_config['config']['node']:
-                osimage = node_config['config']['node'][name]['osimage']
+            # only the grab that packs leaves the peer something to fetch; its task names the image
+            task=request_id and Queue().tasks_in_queue(task='grab_n_pack_n_build_osimage',request_id=request_id,details=True)
+            if task:
+                osimage = task['param'].split(':')[1]
                 self.queue_source_sync(osimage,request_id)
         except Exception as exp:
             self.logger.error(f"{exp}")

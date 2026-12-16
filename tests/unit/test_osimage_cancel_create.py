@@ -14,8 +14,12 @@ writes to it.
 """
 
 import json
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 from jwt import encode
 
 from cases.route_requirements_cases import app as routes_app
@@ -166,7 +170,7 @@ def create_plugin(monkeypatch):
     sent = []
 
     def use(answer, present=True):
-        def submit(path=None, payload=None):
+        def submit(path=None, payload=None, refusal=None):
             sent.append((path, payload))
             return answer
 
@@ -192,3 +196,131 @@ def test_the_default_plugin_says_so_when_there_is_no_trixd_addon(create_plugin):
     plugin, sent = create_plugin({}, present=False)
     assert plugin.cancel(name='imgB') == (False, 'no builder for osimage imgB')
     assert sent == []
+
+
+NO_PACK = 'no active pack found for osimage imgB'
+STOPPING = 'cancelling the build of osimage imgB; its own output shows when it has stopped'
+
+
+def _point_addon_at(monkeypatch, tmp_path, port):
+    """trixd.ini naming a local port. The addon holds where trixd is and its token for the life of the process."""
+    import plugins.addons.trixd as addon
+    ini = tmp_path / 'trixd.ini'
+    ini.write_text(f"[API]\nPROTOCOL = http\nBIND = 127.0.0.1:{port}\nUSERNAME = luna\nPASSWORD = secret\n")
+    monkeypatch.setenv('TRIXD_INI', str(ini))
+    monkeypatch.setattr(addon, '_resolved', None)
+    monkeypatch.setattr(addon, '_token', None)
+    monkeypatch.setattr(addon, '_me', lambda: '127.0.0.1')
+    monkeypatch.setattr(addon, 'TIMEOUT', 0.3)
+    return addon
+
+
+@pytest.fixture
+def trixd(db, tmp_path, monkeypatch):
+    """
+    A listener standing in for trixd, reached by the shipped route, plugin and addon. It gives a
+    token and answers a job with the code and body it is set to, or holds the answer back while
+    'stopping' is set, as trixd does until the build process has ended.
+    """
+    from plugins.osimage.operations.create import default
+    state = {'code': 200, 'body': {'name': 'imgB', 'state': 'cancelled'}, 'stopping': False, 'jobs': []}
+    released = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            code, body = 200, {'token': 'a-token'}
+            if not self.path.endswith('/auth/token'):
+                state['jobs'].append(self.path)
+                code, body = state['code'], state['body']
+                if state['stopping']:
+                    released.wait(10)
+            raw = json.dumps(body).encode()
+            try:
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError:
+                # the caller stopped waiting, which is the case under test
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state['addon'] = _point_addon_at(monkeypatch, tmp_path, server.server_port)
+    _plugin(monkeypatch, default.Plugin)
+    yield state
+    released.set()
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_builder_still_stopping_the_build_is_reported_as_cancelling(trixd):
+    """The builder took the cancel and answers when the build has stopped: that is not 'holds no build'."""
+    trixd['stopping'] = True
+    assert _cancel('imgB') == (200, STOPPING)
+    assert trixd['jobs'] == ['/api/v1/osimage/imgB/actions/cancel']
+
+
+def test_a_second_cancel_while_the_build_is_stopping_gives_the_same_answer(trixd):
+    trixd['stopping'] = True
+    assert _cancel('imgB') == (200, STOPPING)
+    assert _cancel('imgB') == (200, STOPPING)
+    assert len(trixd['jobs']) == 2
+
+
+def test_a_builder_that_answers_in_time_still_says_cancelled(trixd):
+    assert _cancel('imgB') == (200, 'cancelled the build of osimage imgB')
+    assert trixd['jobs'] == ['/api/v1/osimage/imgB/actions/cancel']
+
+
+@pytest.mark.parametrize('code, body', [
+    (404, {'message': 'no build named imgB is held'}),
+    (409, {'message': 'build imgB is already cancelled'}),
+], ids=['no build', 'already ended'])
+def test_a_refusal_from_the_builder_leaves_the_old_answer(trixd, code, body):
+    trixd['code'], trixd['body'] = code, body
+    assert _cancel('imgB') == (404, NO_PACK)
+    assert len(trixd['jobs']) == 1
+
+
+def test_an_unreachable_builder_leaves_the_old_answer(db, tmp_path, monkeypatch):
+    """Nothing listens where trixd.ini points: no request was taken, so nothing is being cancelled."""
+    from plugins.osimage.operations.create import default
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    _point_addon_at(monkeypatch, tmp_path, port)
+    _plugin(monkeypatch, default.Plugin)
+    assert _cancel('imgB') == (404, NO_PACK)
+
+
+@pytest.mark.parametrize('failure', [requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError],
+                         ids=['connect timeout', 'connection failure'])
+def test_a_cancel_that_never_reached_the_builder_leaves_the_old_answer(trixd, monkeypatch, failure):
+    """Only an answer that did not come in time means the builder took the cancel."""
+    post = requests.post
+
+    def unreachable_for_jobs(url, **kwargs):
+        if url.endswith('/auth/token'):
+            return post(url, **kwargs)
+        raise failure('no connection')
+
+    monkeypatch.setattr(trixd['addon'].requests, 'post', unreachable_for_jobs)
+    assert _cancel('imgB') == (404, NO_PACK)
+    assert trixd['jobs'] == []
+
+
+def test_a_create_the_builder_does_not_answer_in_time_still_fails(trixd):
+    """A create has no build to point at until the builder says it took the job."""
+    from plugins.osimage.operations.create import default
+    trixd['stopping'] = True
+    status, message, _ = default.Plugin().create(name='imgB', architecture='x86_64', distribution='redhat',
+                                                 osrelease='9', path='/trinity/images/imgB', request_id='R')
+    assert status is False and message.startswith('the builder did not take the build of osimage imgB')
+    assert trixd['jobs'] == ['/api/v1/osimage/create']

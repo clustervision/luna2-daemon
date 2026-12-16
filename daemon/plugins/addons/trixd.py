@@ -228,7 +228,8 @@ def _reason(answer) -> str:
 def submit(path: str = None, payload: dict = None, refusal: dict = None) -> dict:
     """
     Hand trixd a job and return what it answered, or None when it would not take it.
-    A caller that passes refusal finds the code and the reason of a refusal in it.
+    A caller that passes refusal finds the code and the reason of a refusal in it, or
+    unanswered when trixd took the request and did not answer in time.
 
     notify's terms, with the answer kept: the same token refresh, the same timeout and the
     same refusal to raise. A caller that acts on what came back needs the body, and needs
@@ -249,6 +250,8 @@ def submit(path: str = None, payload: dict = None, refusal: dict = None) -> dict
                                    timeout=TIMEOUT, verify=config['verify'])
         except Exception as exp:
             logger.error(f"could not hand trixd a job at {path}: {exp}")
+            if refusal is not None and isinstance(exp, requests.exceptions.ReadTimeout):
+                refusal.update(unanswered=True)
             return None
         if answer.status_code in (401, 403) and attempt == 1:
             # The token is no longer good to trixd. One more with a fresh one.

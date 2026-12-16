@@ -297,9 +297,10 @@ class Journal():
 
     def queue_source_sync_by_node_name(self,name,request_id=None):
         try:
-            _,node_config=Node().get_node(None,name)
-            if node_config and 'config' in node_config and 'node' in node_config['config'] and name in node_config['config']['node']:
-                osimage = node_config['config']['node'][name]['osimage']
+            # only the grab that packs leaves the peer something to fetch; its task names the image
+            task=Database().get_record(table='queue', where=f"request_id='{request_id}' AND task='grab_n_pack_n_build_osimage' AND param LIKE '{name}:%'")
+            if task:
+                osimage = task[0]['param'].split(':')[1]
                 self.queue_source_sync(osimage,request_id)
         except Exception as exp:
             self.logger.error(f"{exp}")

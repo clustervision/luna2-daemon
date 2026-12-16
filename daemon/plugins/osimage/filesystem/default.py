@@ -58,7 +58,7 @@ class Plugin():
         """
         if (not destination) or (not source):
             return False,"source/destination not provided"
-        command=f"tar -C \"{source}\"/ --one-file-system --exclude=/proc/* --exclude=/sys/* --xattrs --acls --selinux -cf - . | (cd \"{destination}\"/ && tar -xf -)"
+        command=f"tar -C \"{source}\"/ --one-file-system --exclude=/proc/* --exclude=/sys/* --xattrs --acls --selinux -cf - . | (cd \"{destination}\"/ && tar --xattrs --xattrs-include='*' --acls --selinux -xf -)"
         mesg,exit_code = Helper().runcommand(command,True,3600)
         if exit_code == 0:
             return True, "Success"
@@ -111,17 +111,23 @@ class Plugin():
             if not os.path.exists(f"{tmp_dir}/{image_file}.dir"):
                 os.makedirs(f"{tmp_dir}/{image_file}.dir")
             if os.path.exists(f"{tmp_dir}/{image_file}.dir"):
-                unpack=f"cd {tmp_dir}/{image_file}.dir && tar -xf {files_path}/{image_file}"
+                unpack=f"cd {tmp_dir}/{image_file}.dir && tar --xattrs --xattrs-include='*' --acls --selinux -xf {files_path}/{image_file}"
                 regex=re.compile(r"^.+\.bz(ip)?2$")
                 if regex.match(image_file) and os.path.exists('/usr/bin/lbzip2'):
-                    unpack=f"cd {tmp_dir}/{image_file}.dir && lbzip2 -dc < {files_path}/{image_file} | tar xf -"
+                    unpack=f"cd {tmp_dir}/{image_file}.dir && lbzip2 -dc < {files_path}/{image_file} | tar --xattrs --xattrs-include='*' --acls --selinux -xf -"
                 self.logger.info(unpack)
                 message,exit_code = Helper().runcommand(unpack,True,600)
                 self.logger.debug(f"exit_code: {exit_code}, message: {message[:2000]}...")
                 if exit_code == 0:
-                    sync=f"rsync -aHv --numeric-ids --delete-after --exclude=/proc/ --exclude=/dev/ --exclude=/sys/ {tmp_dir}/{image_file}.dir/* {image_path}/ > /tmp/extract.out"
+                    sync,plain=[f"rsync {flags} --numeric-ids --delete-after --exclude=/proc/ --exclude=/dev/ --exclude=/sys/ {tmp_dir}/{image_file}.dir/* {image_path}/ > /tmp/extract.out" for flags in ('-aHAXv','-aHv')]
                     self.logger.info(sync)
                     message,exit_code = Helper().runcommand(sync,True,3600)
+                    if exit_code == 23:
+                        # the image path may not hold ACLs or xattrs: copy as before and say so
+                        self.logger.info(plain)
+                        message,exit_code = Helper().runcommand(plain,True,3600)
+                        if exit_code == 0:
+                            self.logger.warning(f"{image_path} does not hold ACLs or extended attributes; unpacked without them")
                     if exit_code != 0:
                         self.logger.error(f"exit_code: {exit_code}, message: {message[:200]}...")
                 else:

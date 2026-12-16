@@ -17,8 +17,12 @@ regardless, and are what we assert on.
 """
 
 import os
+import subprocess
 
 import pytest
+
+# config_env replaces subprocess.run for the code under test; the validators need the real one
+_REAL_RUN = subprocess.run
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATES_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "daemon", "templates"))
@@ -1129,3 +1133,314 @@ def test_dns_renders_dnssec_only_as_set(config_env, seeded, legacy, enable, vali
                       [{"column": "name", "value": "mycluster"}])
     assert Config().dns_configure() is True
     assert _dnssec_directives(os.path.join(config_env, "named.conf")) == expected
+
+
+# ── one node, several interfaces on one network (TRIX-2054) ─────────────────
+
+SECOND_MAC = "aa:bb:cc:dd:ee:01"
+BACKENDS = [("isc", "4"), ("isc", "6"), ("kea", "4"), ("kea", "6")]
+
+
+def _node(name, group="compute", **columns):
+    from utils.database import Database
+    gid = Database().get_record(table="group", where=f'name="{group}"')[0]["id"]
+    _insert("node", name=name, groupid=gid, **columns)
+
+
+def _interface(node, interface, host, netid, family="4", mac=None, **columns):
+    """Add an interface with host number `host` on the seeded network, in one family."""
+    from utils.database import Database
+    nid = Database().get_record(table="node", where=f'name="{node}"')[0]["id"]
+    _insert("nodeinterface", nodeid=nid, interface=interface, macaddress=mac)
+    ifid = Database().get_record(table="nodeinterface",
+                                 where=f'nodeid={nid} AND interface="{interface}"')[0]["id"]
+    address = ({"ipaddress": f"10.141.0.{host}"} if family == "4"
+               else {"ipaddress_ipv6": f"2001:db8:141::{host}"})
+    _insert("ipaddress", tableref="nodeinterface", tablerefid=ifid, networkid=netid,
+            **address, **columns)
+    return next(iter(address.values()))
+
+
+def _family(family):
+    """Put the seeded network and its node in the family under test; returns the node's address."""
+    from utils.database import Database
+    if family == "4":
+        return NODE_IP
+    _dualstack(Database(), NETWORK)
+    Database().update("ipaddress", [{"column": "ipaddress_ipv6", "value": "2001:db8:141::5"}],
+                      [{"column": "ipaddress", "value": NODE_IP}])
+    return "2001:db8:141::5"
+
+
+def _reservations(config_env, constant, backend, family):
+    """Render the DHCP files; returns the file of this family and its (name, mac, address) rows."""
+    import re
+    from utils.config import Config
+    names = {"isc": ("templ_dhcpd.cfg", "templ_dhcpd6.cfg"),
+             "kea": ("templ_kea-dhcp4.cfg", "templ_kea-dhcp6.cfg")}[backend]
+    constant["DHCP"]["TEMPLATE"], constant["DHCP"]["TEMPLATE6"] = names
+    assert Config().dhcp_overwrite() is True
+    out = "dhcpd.conf" if family == "4" else "dhcpd6.conf"
+    content = open(os.path.join(config_env, out), encoding="utf-8").read()
+    if backend == "isc":
+        rows = re.findall(r"host (\S+)\.[^.\s]+ \{\s*hardware ethernet (\S+);\s*"
+                          r"fixed-address6? (\S+);", content)
+    else:
+        rows = []
+        def _walk(item):
+            if isinstance(item, dict):
+                if "hw-address" in item:
+                    rows.append((item["hostname"], item["hw-address"],
+                                 item.get("ip-address") or item["ip-addresses"][0]))
+                item = list(item.values())
+            if isinstance(item, list):
+                for child in item:
+                    _walk(child)
+        _walk(_kea(content))
+    return content, sorted(rows)
+
+
+def _server_accepts(content, backend, family, tmp_path):
+    """The DHCP server's own parser over the render; skipped, never faked, without the binary."""
+    import shutil
+    binary = shutil.which({"isc": "dhcpd", "kea": f"kea-dhcp{family}"}[backend])
+    if not binary:
+        pytest.skip(f"no {backend} DHCPv{family} server installed")
+    path = str(tmp_path / "validate.conf")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    command = {"isc": [binary, f"-{family}", "-t", "-cf", path], "kea": [binary, "-t", path]}[backend]
+    done = _REAL_RUN(command, capture_output=True, text=True)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def _zone_accepts(zone, path):
+    import shutil
+    binary = shutil.which("named-checkzone")
+    if not binary:
+        pytest.skip("named-checkzone not installed")
+    done = _REAL_RUN([binary, zone, path], capture_output=True, text=True)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def _zone_records(path):
+    """{(label, type): [value, ...]} as the zone file states them."""
+    records = {}
+    for line in open(path, encoding="utf-8").read().splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[1] == "IN" and parts[2] in ("A", "AAAA", "PTR"):
+            records.setdefault((parts[0], parts[2]), []).append(parts[3])
+    return records
+
+
+@pytest.mark.regression
+def test_the_dhcp_validators_refuse_two_hosts_of_one_name(tmp_path):
+    """The checks below rest on the real parser saying no; a stubbed run would accept anything."""
+    host = "host node001.cluster { hardware ethernet aa:bb:cc:dd:ee:%02d; }\n"
+    accepted, output = _server_accepts(host % 1 + host % 2, "isc", "4", tmp_path)
+    assert not accepted and "already exists" in output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("backend,family", BACKENDS)
+@pytest.mark.parametrize("bootif_first", [True, False])
+def test_dhcp_second_interface_on_a_network_gets_its_own_name(config_env, seeded, constant, tmp_path,
+                                                              backend, family, bootif_first):
+    """Two interfaces of one node on one network: the provisioning one keeps <node>, the other
+    is <node>-<interface>, whichever row comes first. dhcpd refuses two hosts of one name."""
+    _family(family)
+    _node("node002")
+    order = [("BOOTIF", 12, NODE_MAC[:-2] + "12"), ("eth1", 13, NODE_MAC[:-2] + "13")]
+    for interface, host, mac in order if bootif_first else reversed(order):
+        _interface("node002", interface, host, seeded["netid"], family, mac=mac)
+    content, rows = _reservations(config_env, constant, backend, family)
+    names = {mac: name for name, mac, _ in rows}
+    assert names == {NODE_MAC: "node001", NODE_MAC[:-2] + "12": "node002",
+                     NODE_MAC[:-2] + "13": "node002-eth1"}
+    accepted, output = _server_accepts(content, backend, family, tmp_path)
+    assert accepted, output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("backend,family", BACKENDS)
+def test_dhcp_provisioning_interface_is_the_node_setting_then_the_group_then_bootif(
+        config_env, seeded, constant, tmp_path, backend, family):
+    """The bare name goes to the provisioning interface as boot resolves it; where none of the
+    interfaces on the network is that one, every one of them carries its interface."""
+    _family(family)
+    _insert("group", name="storage", provision_interface="eth0")
+    _node("bygroup", group="storage")
+    _node("bynode", group="storage", provision_interface="eth2")
+    _node("neither")
+    macs = {}
+    for number, (node, interface) in enumerate([("bygroup", "eth0"), ("bygroup", "BOOTIF"),
+                                                ("bynode", "eth0"), ("bynode", "eth2"),
+                                                ("neither", "eth1"), ("neither", "eth2")]):
+        mac = f"aa:bb:cc:00:01:{number:02d}"
+        _interface(node, interface, 20 + number, seeded["netid"], family, mac=mac)
+        macs[mac] = (node, interface)
+    content, rows = _reservations(config_env, constant, backend, family)
+    names = {macs[mac]: name for name, mac, _ in rows if mac in macs}
+    assert names == {("bygroup", "eth0"): "bygroup", ("bygroup", "BOOTIF"): "bygroup-bootif",
+                     ("bynode", "eth0"): "bynode-eth0", ("bynode", "eth2"): "bynode",
+                     ("neither", "eth1"): "neither-eth1", ("neither", "eth2"): "neither-eth2"}
+    accepted, output = _server_accepts(content, backend, family, tmp_path)
+    assert accepted, output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("backend,family", BACKENDS)
+def test_dhcp_interface_part_of_a_name_is_lower_case_letters_digits_and_dashes(
+        config_env, seeded, constant, tmp_path, backend, family):
+    """An interface name may hold a colon, a dot and capitals; dhcpd refuses a colon in a host
+    name, so the interface part is reduced before it is used."""
+    _family(family)
+    _interface("node001", "ib0:1", 30, seeded["netid"], family, mac="aa:bb:cc:00:02:01")
+    _interface("node001", "Eth0.100", 31, seeded["netid"], family, mac="aa:bb:cc:00:02:02")
+    content, rows = _reservations(config_env, constant, backend, family)
+    assert sorted(name for name, _, _ in rows) == ["node001", "node001-eth0-100", "node001-ib0-1"]
+    accepted, output = _server_accepts(content, backend, family, tmp_path)
+    assert accepted, output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("backend,family", BACKENDS)
+def test_dhcp_and_dns_keep_the_node_name_where_one_reservation_carries_it(
+        config_env, seeded, constant, tmp_path, backend, family):
+    """A file dhcpd accepts today must not change. One reservation per node and network keeps
+    <node>, also on a non-provisioning interface, with an interface on another network, and
+    beside interfaces that get no reservation: no MAC, no address, or served from the pool."""
+    from utils.database import Database
+    address = _family(family)
+    _insert("network", name="ipmi", network="10.148.0.0", subnet="16", dhcp=1,
+            dhcp_range_begin="10.148.10.1", dhcp_range_end="10.148.10.254", zone="ipmi")
+    ipmi = Database().get_record(table="network", where='name="ipmi"')[0]["id"]
+    nid = Database().get_record(table="node", where='name="node001"')[0]["id"]
+    _insert("nodeinterface", nodeid=nid, interface="BMC", macaddress="aa:bb:cc:00:03:01")
+    bmc = Database().get_record(table="nodeinterface", where='interface="BMC"')[0]["id"]
+    _insert("ipaddress", ipaddress="10.148.0.5", tableref="nodeinterface", tablerefid=bmc,
+            networkid=ipmi)
+    _interface("node001", "bond0", 40, seeded["netid"], family)
+    _node("node002")
+    _interface("node002", "BOOTIF", 41, seeded["netid"], family)
+    eth1 = _interface("node002", "eth1", 42, seeded["netid"], family, mac="aa:bb:cc:00:03:02")
+
+    from utils.config import Config
+    assert Config().dns_configure() is True
+    labels = {label for label, _ in _zone_records(os.path.join(config_env, f"{NETWORK}.luna.zone"))}
+    assert labels == {"controller", "node001", "node002"}
+    assert _zone_records(os.path.join(config_env, "ipmi.luna.zone"))[("node001", "A")] == ["10.148.0.5"]
+
+    _insert("nodeinterface", nodeid=nid, interface="eth9", macaddress="aa:bb:cc:00:03:03")
+    eth9 = Database().get_record(table="nodeinterface", where='interface="eth9"')[0]["id"]
+    _insert("ipaddress", tableref="nodeinterface", tablerefid=eth9, networkid=seeded["netid"],
+            dhcp=1)
+    content, rows = _reservations(config_env, constant, backend, family)
+    bmc_row = [("node001", "aa:bb:cc:00:03:01", "10.148.0.5")] if family == "4" else []
+    assert rows == sorted([("node001", NODE_MAC, address), ("node002", "aa:bb:cc:00:03:02", eth1)]
+                          + bmc_row)
+    accepted, output = _server_accepts(content, backend, family, tmp_path)
+    assert accepted, output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("family", ["4", "6"])
+def test_dns_second_interface_on_a_network_gets_its_own_records(config_env, seeded, family):
+    """<node>.<network> is the provisioning interface, whichever row comes last, and the other
+    interface resolves as <node>-<interface>, forward and reverse."""
+    from utils.config import Config
+    address = _family(family)
+    _node("node002")
+    eth1 = _interface("node002", "eth1", 13, seeded["netid"], family, mac=SECOND_MAC)
+    bootif = _interface("node002", "BOOTIF", 12, seeded["netid"], family, mac=NODE_MAC[:-2] + "12")
+    second = _interface("node001", "eth1", 6, seeded["netid"], family, mac=NODE_MAC[:-2] + "06")
+    assert Config().dns_configure() is True
+
+    kind = "A" if family == "4" else "AAAA"
+    forward_file = os.path.join(config_env, f"{NETWORK}.luna.zone")
+    forward = {key: value for key, value in _zone_records(forward_file).items() if key[1] == kind}
+    assert forward == {("node001", kind): [address], ("node001-eth1", kind): [second],
+                       ("node002", kind): [bootif], ("node002-eth1", kind): [eth1],
+                       **({("controller", kind): forward[("controller", kind)]})}
+    accepted, output = _zone_accepts(f"luna.{NETWORK}", forward_file)
+    assert accepted, output
+
+    reverse_zone = "0.141.10.in-addr.arpa" if family == "4" else "0.0.0.0.1.4.1.0.8.b.d.0.1.0.0.2.ip6.arpa"
+    reverse_file = os.path.join(config_env, f"{reverse_zone}.luna.zone")
+    pointers = sorted(value for (_, rtype), values in _zone_records(reverse_file).items()
+                      if rtype == "PTR" for value in values if not value.startswith("controller"))
+    assert pointers == ["node001-eth1.cluster.", "node001.cluster.",
+                        "node002-eth1.cluster.", "node002.cluster."]
+    accepted, output = _zone_accepts(f"luna.{reverse_zone}", reverse_file)
+    assert accepted, output
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("backend,family", BACKENDS)
+def test_dhcp_and_dns_give_an_interface_the_same_name(config_env, seeded, constant, backend, family):
+    """The name a DHCP server hands an interface is the name its address resolves under."""
+    from utils.config import Config
+    _family(family)
+    _insert("group", name="storage", provision_interface="eth0")
+    _node("node002", group="storage")
+    _interface("node001", "eth1", 6, seeded["netid"], family, mac=SECOND_MAC)
+    _interface("node001", "bond0", 7, seeded["netid"], family)
+    _interface("node002", "BOOTIF", 12, seeded["netid"], family, mac="aa:bb:cc:00:04:01")
+    _interface("node002", "eth0", 13, seeded["netid"], family, mac="aa:bb:cc:00:04:02")
+    _, rows = _reservations(config_env, constant, backend, family)
+    assert len(rows) == 4
+    assert Config().dns_configure() is True
+    kind = "A" if family == "4" else "AAAA"
+    resolves = {value: label
+                for (label, rtype), values in
+                _zone_records(os.path.join(config_env, f"{NETWORK}.luna.zone")).items()
+                if rtype == kind for value in values}
+    assert {address: resolves.get(address) for _, _, address in rows} == \
+           {address: name for name, _, address in rows}
+    assert "node001-bond0" in resolves.values()
+
+
+@pytest.mark.regression
+def test_dns_dynamic_update_carries_the_interface_name(config_env, seeded, monkeypatch):
+    """On a network that hands nodes an address from the pool the records go out as dynamic
+    updates, one per interface, under the same names as the zone file."""
+    from utils.config import Config
+    from utils.database import Database
+    from utils.helper import Helper
+    Database().update("network", [{"column": "dhcp_nodes_in_pool", "value": 1}],
+                      [{"column": "name", "value": NETWORK}])
+    _interface("node001", "eth1", 6, seeded["netid"], mac=SECOND_MAC)
+    sent = []
+
+    class _Dns:
+        def nsupdate(self, host, ipaddress, **_):
+            sent.append((host, ipaddress))
+            return True, "ok"
+
+    real_load = Helper.plugin_load
+    monkeypatch.setattr(Helper, "plugin_load", lambda self, plugins, root, *levels, **kw:
+                        _Dns if root == "hooks/config" and "dns" in levels
+                        else real_load(self, plugins, root, *levels, **kw))
+    assert Config().dns_configure() is True
+    updates = [row for row in sent if row[0].startswith("node001")]
+    assert sorted(updates) == [("node001-eth1.cluster", "10.141.0.6"), ("node001.cluster", NODE_IP)]
+
+
+@pytest.mark.regression
+def test_dhcp_reports_a_reservation_name_that_is_still_taken(config_env, seeded, constant, caplog):
+    """A node that is really called <node>-<interface> still collides with that interface. The
+    render is left alone and the log names the node and the interface, once."""
+    import logging
+    _interface("node001", "eth1", 6, seeded["netid"], mac=SECOND_MAC)
+    with caplog.at_level(logging.ERROR, logger="luna2-daemon"):
+        _, rows = _reservations(config_env, constant, "isc", "4")
+    assert "already in use" not in caplog.text
+    _node("node001-eth1")
+    _interface("node001-eth1", "BOOTIF", 7, seeded["netid"], mac="aa:bb:cc:00:05:01")
+    with caplog.at_level(logging.ERROR, logger="luna2-daemon"):
+        _, rows = _reservations(config_env, constant, "isc", "4")
+    reports = [record.getMessage() for record in caplog.records if "already in use" in record.getMessage()]
+    assert len(reports) == 1
+    assert "node node001-eth1 interface BOOTIF" in reports[0]
+    assert sorted(name for name, _, _ in rows) == ["node001", "node001-eth1", "node001-eth1"]
+

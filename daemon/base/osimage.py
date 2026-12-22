@@ -592,6 +592,11 @@ class OSImage():
                 try:
                     targets = OsImager._mount_targets_below(osimage_path)
                     if targets:
+                        if not check_only:
+                            # the route checks first, so this is a replay with nobody to answer to:
+                            # the housekeeper reports the tree for as long as it stays behind
+                            Queue().add_task_to_queue(task='check_removed_osimage', param=f'{name}:{osimage_path}',
+                                                      subsystem='housekeeper', request_id='__image_delete__', when='5m')
                         return False, f"Invalid request: osimage {name} not removed: still mounted below {osimage_path}: {', '.join(targets)}"
                     if not check_only:
                         removed_path = f"{osimage_path.rstrip('/')}.removed-{int(time())}"

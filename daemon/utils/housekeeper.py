@@ -135,6 +135,25 @@ class Housekeeper(object):
                                         self.logger.error(f"Path {first} does not exist. Cannot remove")
                                 else:
                                     self.logger.error(f"Path {first} is not safe. Cannot remove")
+                            case 'check_removed_osimage':
+                                name,path=details['param'].split(':',1)
+                                leftover=os.path.exists(path) and not Database().id_by_name('osimage', name)
+                                new_state = f'osimage {name} removed, but still on disk'
+                                status,current=Monitor().get_itemstatus(item='mother', name='journal')
+                                current=current['monitor']['status']['journal'] if status else {}
+                                state = None
+                                # only over an ok entry: a journal_mother problem or another image stays on show
+                                if leftover and str(current.get('status')) == '200':
+                                    state = {'state': new_state, 'status': '501'}
+                                elif not leftover and current.get('state') == new_state:
+                                    state = {'state': 'journal_mother ok', 'status': '200'}
+                                if state:
+                                    Monitor().update_itemstatus(item='mother', name='journal',
+                                                                request_data={'monitor': {'status': {'journal': state}}})
+                                if leftover:
+                                    # forced: this run is still in the queue and would count as the same task
+                                    Queue().add_task_to_queue(task=task, param=details['param'], subsystem='housekeeper',
+                                                              request_id=request_id, force=True, when='5m')
                             case 'remove_osimage_on_remote':
                                 if ha_object.get_hastate():
                                     osimage=first

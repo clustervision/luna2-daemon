@@ -92,6 +92,8 @@ def test_a_new_group_gets_the_default_osimage_filter(db):
     document = _stored_filter(db, 'new')
     assert document, 'a new group has no osimage_filter'
     assert sorted(json.loads(document)) == ['no_new_files', 'preserve', 'preserve_empty']
+    # RHEL keeps crontabs in var/spool/cron, Ubuntu one level down in crontabs/
+    assert 'var/spool/cron/***' in json.loads(document)['preserve']
     from utils.osimagefilter import DEFAULT_B64
     assert db.get_record(table='group', where='name = "new"')[0]['osimage_filter'] == DEFAULT_B64
 

@@ -20,7 +20,7 @@ The osimage_filter a new group starts with.
 An empty filter means no filter: a sync or auto install converges the disk to
 the image and removes everything the image does not carry. The minimum excludes
 below keep a healthy disk's own state across that -- the running kernel's NVIDIA
-modules, the sssd cache, the machine's logs and mail spool.
+modules, the sssd cache, the machine's logs, mail spool and crontabs.
 
 DEFAULT is the document an operator reads and edits per group or node;
 DEFAULT_B64 is how the column stores it. The value is a constant rather than
@@ -42,6 +42,7 @@ DEFAULT = """{
     "var/lib/logrotate.status",
     "var/lib/systemd/random-seed",
     "var/lib/sss/***",
+    "var/spool/cron/***",
     "var/spool/anacron/***"
   ],
   "preserve_empty": ["tmp", "var/tmp", "var/spool/postfix", "home", "scratch", "data", "local"],

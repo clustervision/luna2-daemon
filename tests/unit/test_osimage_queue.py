@@ -501,7 +501,7 @@ def image(db, tmp_path):
 
 
 def test_delete_osimage_refuses_a_tree_with_a_mount_below_it(db, image, monkeypatch):
-    """A delayed delete would walk through the mount, so nothing is queued and all stays."""
+    """A delayed delete would walk through the mount, so only a check is queued and all stays."""
     from base.osimage import OSImage
     from utils.osimage import OsImage
     monkeypatch.setattr(OsImage, '_mount_targets_below',
@@ -512,7 +512,8 @@ def test_delete_osimage_refuses_a_tree_with_a_mount_below_it(db, image, monkeypa
     assert ok is False
     assert message == (f"Invalid request: osimage img not removed: still mounted below {image}: "
                        f"{image}/sys/efi, {image}/proc")
-    assert not db.get_record(table='queue'), "nothing may be queued on a refusal"
+    queued = [row['task'] for row in db.get_record(table='queue')]
+    assert queued == ['check_removed_osimage'], "no removal work may be queued on a refusal"
     assert db.get_record(table='osimage', where="name='img'"), "the record stays"
     assert (image / 'etc').is_dir(), "the tree stays where it was"
 
@@ -626,3 +627,112 @@ def test_a_delete_that_passes_the_check_is_journalled_once_and_carried_out(db, i
     queued = db.get_record(table='queue', where="task='remove_osimage_path'")
     assert [row['param'] for row in queued] == [f"{image}.removed-1700000000"]
     assert not image.exists() and not db.get_record(table='osimage', where="name='img'")
+
+
+OK_STATE = {'state': 'journal_mother ok', 'status': '200'}
+LEFTOVER_STATE = {'state': 'osimage img removed, but still on disk', 'status': '501'}
+
+
+def _journal_entry(state=None):
+    """The mother/journal monitor entry; written first when a state is given."""
+    from base.monitor import Monitor
+    if state:
+        Monitor().update_itemstatus(item='mother', name='journal',
+                                    request_data={'monitor': {'status': {'journal': state}}})
+    return Monitor().get_itemstatus(item='mother', name='journal')[1]['monitor']['status']['journal']
+
+
+@pytest.fixture
+def refused(db, image, monkeypatch):
+    """A tree with a mount below it on a controller whose journal thread reports ok."""
+    from utils.dbstructure import DBStructure
+    from utils.osimage import OsImage
+    for table in ['monitor', 'reference', 'ha']:
+        db.create(table, DBStructure().get_database_table_structure(table))
+    monkeypatch.setattr(OsImage, '_mount_targets_below', staticmethod(lambda _path: [f"{image}/proc"]))
+    _journal_entry(OK_STATE)
+    return image
+
+
+def _check_pass(db):
+    """One real housekeeper pass with the queued check due; returns what is queued afterwards."""
+    import threading
+    from base.monitor import Monitor
+    from utils.housekeeper import Housekeeper
+    db.update('queue', [{'column': 'created', 'value': 'NOW'}], [{'column': 'task', 'value': 'check_removed_osimage'}])
+    stop = threading.Event()
+    stop.set()
+    Housekeeper().tasks_mother(stop)
+    tasks = Monitor().get_itemstatus(item='mother', name='tasks')[1]['monitor']['status']['tasks']
+    assert tasks['state'] == 'tasks_mother ok', "the pass itself must not have failed"
+    return [(row['task'], row['param']) for row in db.get_record(table='queue') or []]
+
+
+def _refused_replay(db):
+    """The replay is refused, and the hash sweep then takes the record away."""
+    from base.osimage import OSImage
+    ok, _ = OSImage().delete_osimage('img')
+    assert ok is False
+    db.delete_row('osimage', [{"column": "name", "value": "img"}])
+
+
+def test_a_refused_check_only_queues_nothing(db, refused):
+    """An admin who is refused has the answer; only a replay has nobody to answer to."""
+    from base.osimage import OSImage
+
+    ok, _ = OSImage().delete_osimage('img', check_only=True)
+
+    assert ok is False and not db.get_record(table='queue')
+    assert _journal_entry() == OK_STATE
+
+
+def test_a_tree_left_behind_is_reported_and_checked_again(db, refused):
+    """Reported for as long as the tree is there, each check queueing the next one."""
+    _refused_replay(db)
+    check = [('check_removed_osimage', f"img:{refused}")]
+    assert _journal_entry() == OK_STATE, "not before the sweep has had time to take the record"
+
+    for _ in range(2):
+        assert _check_pass(db) == check
+        assert _journal_entry() == LEFTOVER_STATE
+
+
+def test_the_report_clears_once_the_tree_is_gone(db, refused):
+    """No restart and no admin action beyond removing the tree."""
+    import shutil
+    _refused_replay(db)
+    assert _check_pass(db) and _journal_entry() == LEFTOVER_STATE
+
+    shutil.rmtree(refused)
+
+    assert _check_pass(db) == []
+    assert _journal_entry() == OK_STATE
+
+
+def test_an_image_that_exists_again_is_not_reported(db, refused):
+    """A record under that name owns the tree again, as on a master, where the sweep keeps it."""
+    from base.osimage import OSImage
+    OSImage().delete_osimage('img')
+    assert [row['task'] for row in db.get_record(table='queue')] == ['check_removed_osimage']
+
+    assert _check_pass(db) == []
+    assert _journal_entry() == OK_STATE
+
+
+@pytest.mark.parametrize('other', [
+    {'state': 'journal_mother execution problems detected: boom', 'status': '500'},
+    {'state': 'osimage other removed, but still on disk', 'status': '501'},
+])
+def test_another_state_on_the_entry_is_neither_overwritten_nor_cleared(db, refused, other):
+    """The entry also carries the journal thread's own problem, and other leftover trees."""
+    import shutil
+    _refused_replay(db)
+    _journal_entry(other)
+
+    assert _check_pass(db) == [('check_removed_osimage', f"img:{refused}")], "it keeps checking"
+    assert _journal_entry() == other
+
+    shutil.rmtree(refused)
+
+    assert _check_pass(db) == []
+    assert _journal_entry() == other

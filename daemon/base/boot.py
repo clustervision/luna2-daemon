@@ -1585,6 +1585,11 @@ class Boot():
                 data['distribution'] = data['distribution'].lower()
                 data['osrelease'] = osimage[0]['osrelease'] or 'default'
 
+        # The kickstart route carries no token and its answer holds the BMC password.
+        if method == 'kickstart' and data['imagefile'] != 'kickstart':
+            self.logger.warning(f"kickstart refused for node {node}: its image is not a kickstart image")
+            return False, f"Node {node} does not use a kickstart image"
+
         if data['nodename']:
             nodeinterface = Database().get_record_join(
                 [

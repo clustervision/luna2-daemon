@@ -290,6 +290,19 @@ class OSImage():
             return ''
         return f'; warning: path {full} does not exist on this controller'
 
+    def path_refusal(self, data=None):
+        """
+        The path names a directory on the controller and is handed to tar, rsync and
+        the queue. Empty, relative and absolute are all valid, and so is a space: an image
+        name may hold one and is its default path. A shell character, other whitespace and
+        a segment that reads as an option are not.
+        """
+        given = str((data or {}).get('path') or '')
+        if re.search(r'[^\S ]|[`$;&|<>(){}\\*?#!\'"]', given) or any(part.startswith('-') for part in given.split('/')):
+            return (f"Invalid request: path {given} is refused: no shell characters, "
+                    "no tab or newline and no part that starts with '-'")
+        return None
+
     def last_packed(self, imagefile=None, created=None):
         """
         When this controller recorded the checksum of the image archive, which ends a pack.
@@ -318,6 +331,9 @@ class OSImage():
         }
         if request_data:
             data = request_data['config']['osimage'][name]
+            refusal = self.path_refusal(data)
+            if refusal:
+                return False, refusal
             image = Database().get_record(table='osimage', where=f"name = '{name}'")
             if image:
                 image_id = image[0]['id']
@@ -436,6 +452,9 @@ class OSImage():
         response = {"message": 'Internal error: OS image copy failed. No sign of life of spawned thread'}
         if request_data:
             data = request_data['config']['osimage'][name]
+            refusal = self.path_refusal(data)
+            if refusal:
+                return False, refusal
             bare = False
             nocopy = False
             tag = None
@@ -1221,6 +1240,9 @@ class OSImage():
         response="Internal error"
         if request_data:
             data = request_data['config']['osimage'][name]
+            refusal = self.path_refusal(data)
+            if refusal:
+                return False, refusal
             bare = False
             if 'bare' in data:
                 bare = data['bare']

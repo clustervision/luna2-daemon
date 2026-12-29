@@ -32,6 +32,7 @@ __status__      = 'Development'
 
 import os
 import re
+import shlex
 from utils.log import Log
 from utils.helper import Helper
 
@@ -58,7 +59,7 @@ class Plugin():
         """
         if (not destination) or (not source):
             return False,"source/destination not provided"
-        command=f"tar -C \"{source}\"/ --one-file-system --exclude=/proc/* --exclude=/sys/* --xattrs --acls --selinux -cf - . | (cd \"{destination}\"/ && tar --xattrs --xattrs-include='*' --acls --selinux -xf -)"
+        command=f"tar -C {shlex.quote(source)}/ --one-file-system --exclude=/proc/* --exclude=/sys/* --xattrs --acls --selinux -cf - . | (cd {shlex.quote(destination)}/ && tar --xattrs --xattrs-include='*' --acls --selinux -xf -)"
         mesg,exit_code = Helper().runcommand(command,True,3600)
         if exit_code == 0:
             return True, "Success"
@@ -111,15 +112,18 @@ class Plugin():
             if not os.path.exists(f"{tmp_dir}/{image_file}.dir"):
                 os.makedirs(f"{tmp_dir}/{image_file}.dir")
             if os.path.exists(f"{tmp_dir}/{image_file}.dir"):
-                unpack=f"cd {tmp_dir}/{image_file}.dir && tar --xattrs --xattrs-include='*' --acls --selinux -xf {files_path}/{image_file}"
+                # quoted once: each is one word to the shell, whatever it holds
+                unpack_dir=shlex.quote(f"{tmp_dir}/{image_file}.dir")
+                archive=shlex.quote(f"{files_path}/{image_file}")
+                unpack=f"cd {unpack_dir} && tar --xattrs --xattrs-include='*' --acls --selinux -xf {archive}"
                 regex=re.compile(r"^.+\.bz(ip)?2$")
                 if regex.match(image_file) and os.path.exists('/usr/bin/lbzip2'):
-                    unpack=f"cd {tmp_dir}/{image_file}.dir && lbzip2 -dc < {files_path}/{image_file} | tar --xattrs --xattrs-include='*' --acls --selinux -xf -"
+                    unpack=f"cd {unpack_dir} && lbzip2 -dc < {archive} | tar --xattrs --xattrs-include='*' --acls --selinux -xf -"
                 self.logger.info(unpack)
                 message,exit_code = Helper().runcommand(unpack,True,600)
                 self.logger.debug(f"exit_code: {exit_code}, message: {message[:2000]}...")
                 if exit_code == 0:
-                    sync,plain=[f"rsync {flags} --numeric-ids --delete-after --exclude=/proc/ --exclude=/dev/ --exclude=/sys/ {tmp_dir}/{image_file}.dir/* {image_path}/ > /tmp/extract.out" for flags in ('-aHAXv','-aHv')]
+                    sync,plain=[f"rsync {flags} --numeric-ids --delete-after --exclude=/proc/ --exclude=/dev/ --exclude=/sys/ {unpack_dir}/* {shlex.quote(image_path)}/ > /tmp/extract.out" for flags in ('-aHAXv','-aHv')]
                     self.logger.info(sync)
                     message,exit_code = Helper().runcommand(sync,True,3600)
                     if exit_code == 23:
@@ -133,7 +137,7 @@ class Plugin():
                 else:
                     self.logger.error(f"exit_code: {exit_code}, message: {message[:200]}...")
                 # always cleanup to save space
-                cleanup=f"rm -rf {tmp_dir}/{image_file}.dir"
+                cleanup=f"rm -rf {unpack_dir}"
                 Helper().runcommand(cleanup,True,3600)
                 if exit_code == 0:
                     return True, "Success"

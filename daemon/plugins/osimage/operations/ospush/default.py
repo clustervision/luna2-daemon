@@ -30,6 +30,7 @@ __maintainer__  = 'Antoine Schonewille'
 __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
+import shlex
 from utils.log import Log
 from utils.helper import Helper
 
@@ -68,17 +69,17 @@ class Plugin():
                     # /.{grab} anchors the exclude patterns at image_path regardless of how
                     # grab is written; no --delete-after on purpose, a push must not remove node-local state
                     if nodry is True: # nodry is True means it's for real
-                        command=f"rsync -aHvR --numeric-ids --one-file-system {exclude_string} {image_path}/.{grab} {node}:/ >> '{self.output}'"
+                        command=f"rsync -aHvR --numeric-ids --one-file-system {exclude_string} {shlex.quote(image_path)}/.{grab} {node}:/ >> '{self.output}'"
                     else:
-                        command=f"rsync -aHvnR --numeric-ids --one-file-system {exclude_string} {image_path}/.{grab} {node}:/ >> '{self.output}'"
+                        command=f"rsync -aHvnR --numeric-ids --one-file-system {exclude_string} {shlex.quote(image_path)}/.{grab} {node}:/ >> '{self.output}'"
                     self.logger.info(command)
                     message,exit_code = Helper().runcommand(command,True,3600)
                     self.logger.debug(f"exit_code = {exit_code}")
         else:
             if nodry is True: # nodry is True means it's for real
-                command=f"rsync -aHv --numeric-ids --delete-after {exclude_string} {image_path}/* {node}:/ > '{self.output}'"
+                command=f"rsync -aHv --numeric-ids --delete-after {exclude_string} {shlex.quote(image_path)}/* {node}:/ > '{self.output}'"
             else:
-                command=f"rsync -aHnv --numeric-ids --delete-after {exclude_string} {image_path}/* {node}:/ > '{self.output}'"
+                command=f"rsync -aHnv --numeric-ids --delete-after {exclude_string} {shlex.quote(image_path)}/* {node}:/ > '{self.output}'"
             self.logger.info(command)
             message,exit_code = Helper().runcommand(command,True,3600)
 

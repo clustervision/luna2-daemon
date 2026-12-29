@@ -33,6 +33,7 @@ __status__      = 'Development'
 
 import re
 import threading
+from base64 import b64decode
 from sys import maxunicode
 from itertools import chain
 from functools import wraps
@@ -51,6 +52,13 @@ REG_EXP = {
     'name': { 'regexp': r'^[a-zA-Z0-9\-\.\_\ ]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\' and \'.\'' },
     'artefactfile': { 'regexp': r'^[a-zA-Z0-9\-\.\_\+]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, \'-\', \'_\', \'.\' and \'+\'' },
     'filename': { 'regexp': r'^[a-zA-Z0-9\-\.\_\+\ ]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\', \'.\' and \'+\'' },
+    # an OS image's tree and files are named to commands on the controller. empty clears,
+    # and '!' is in what GET shows for a missing one, which an edit form sends back
+    'osimagepath': { 'regexp': r'^(?!-)(?!(.*/)?\.\.(/|$))[^`$;&|<>(){}\\*?#\'"]*$', 'error': 'a path without quotes or the shell characters ` $ ; & | < > ( ) { } \\ * ? #, not starting with \'-\' and without a \'..\' part' },
+    # the grab filters are read by a shell as they are written: wildcards stay, an entry
+    # is no option, and a control character arrives here as a backslash
+    'osimagefilter': { 'regexp': r'^(?!-)(?!.*[ ,]-)[a-zA-Z0-9 ,/._+*?\[\]!^@:%=~-]*$', 'error': 'entries separated by \',\', whitespace or a new line, of characters a-z A-Z, numbers 0-9 and / . _ + - * ? [ ] ! ^ @ : % = ~, none starting with \'-\'' },
+    'osimagefile': { 'regexp': r'^[a-zA-Z0-9\-\.\_\+\ \!]*$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\', \'.\', \'+\' and \'!\'' },
     # anchored as a whole: the earlier '^[...]+|$' was an alternation whose first
     # branch had no end anchor, so any value starting with a valid character passed
     # whatever followed it - a quote included - on every field using this rule
@@ -151,6 +159,13 @@ MATCH = {
     'scope': 'profilescope',
     'object_type': 'strictname',
     'file': 'artefactfile',
+    # read by osimage_fields only: path and imagefile mean other things in other bodies
+    'osimage.path': 'osimagepath',
+    'osimage.imagefile': 'osimagefile',
+    'osimage.kernelfile': 'osimagefile',
+    'osimage.initrdfile': 'osimagefile',
+    'osimage.grab_filesystems': 'osimagefilter',
+    'osimage.grab_exclude': 'osimagefilter',
     'osimagetag': 'tagandclear',
     'roles': 'loosecsv',
     'scripts': 'loosecsv',
@@ -296,11 +311,48 @@ def validate_name(function):
     return decorator
 
 
+def osimage_fields(images=None):
+    """
+    This method will filter the ruled fields of OS images: records by name in a route
+    body, rows in a cluster import, keys in any case, as the database reads them. Such a
+    field is text or nothing: a list or an object would be stored as text no rule saw.
+    """
+    records = images.values() if isinstance(images, dict) else images if isinstance(images, list) else []
+    for record in records:
+        for field, value in record.items() if isinstance(record, dict) else []:
+            name = f'osimage.{field.lower()}'
+            if value is None or name not in MATCH:
+                continue
+            if not isinstance(value, str):
+                _st().error = f"field {name} takes text only, not a list, an object, a number or a boolean"
+            elif MATCH[name] == 'osimagefilter':
+                filter_data(grab_filter_text(filter_data(value, field)), name)
+            else:
+                filter_data(value, name)
+
+
+def grab_filter_text(stored=None):
+    """
+    This method will return the text the image worker reads from a stored grab filter:
+    base64 when it looks like it and holds ascii, else as it is. A line end separates
+    entries; any other control character is made a backslash, which the rule refuses.
+    """
+    if re.match(r"^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?$", stored):
+        try:
+            stored = b64decode(stored).decode('ascii')
+        except ValueError:
+            pass
+    return control_char_re.sub('\\\\', re.sub(r'\r?\n', ',', stored))
+
+
 def parse_dict(data=None):
     """
     This method will parse the dictionary.
     """
     for item in data.keys():
+        # a small speck on a beautiful piece of code, and the only viable option: our apologies
+        if item.lower() in ('osimage', 'osimagetag'):
+            osimage_fields(data[item])
         data[item] = parse_item(data[item],item)
     return data
 

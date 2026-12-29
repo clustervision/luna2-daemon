@@ -30,6 +30,7 @@ __maintainer__  = 'Antoine Schonewille'
 __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
+import shlex
 from utils.log import Log
 from utils.helper import Helper
 
@@ -53,7 +54,7 @@ class Plugin():
         # file_to_remove is the file that needs to be removed
         message = 'No file found'
         if files_path and file_to_remove:
-            command = f"cd {files_path} && rm -f {file_to_remove}"
+            command = f"cd {files_path} && rm -f -- {shlex.quote(file_to_remove)}"
             self.logger.info(f"I will run: {command}")
             message, exit_code = Helper().runcommand(command, True, 300)
             if exit_code == 0:

@@ -31,6 +31,7 @@ __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
 import os
+import shlex
 from utils.log import Log
 from utils.helper import Helper
 
@@ -78,7 +79,7 @@ class Plugin():
         # torrent_file = files_path + '/' + image_file + ".torrent"
         torrent_file = image_file + ".torrent"
 
-        command = f"transmission-create -t {proto}://{host}:{port}/announce -o {torrent_file} {image_file}"
+        command = f"transmission-create -t {proto}://{host}:{port}/announce -o {shlex.quote(torrent_file)} {shlex.quote(image_file)}"
         message, exit_code = Helper().runcommand(command, True, 600)
 
         if exit_code == 0:
@@ -109,7 +110,7 @@ class Plugin():
         self.logger = Log.get_logger()
         if files_path and image_file:
             torrent_file = image_file + ".torrent"
-            command = f"cd {files_path} && rm -f {torrent_file}"
+            command = f"cd {files_path} && rm -f -- {shlex.quote(torrent_file)}"
             self.logger.info(f"what i will run: {command}")
             message, exit_code = Helper().runcommand(command, True, 60)
             command = "systemctl restart aria2c.service"

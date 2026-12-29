@@ -30,6 +30,7 @@ __maintainer__  = 'Antoine Schonewille'
 __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
+import shlex
 from utils.log import Log
 from utils.helper import Helper
 from utils.kernels import newest_kernel
@@ -69,17 +70,17 @@ class Plugin():
                 if exit_code == 0:
                     command=None
                     if nodry is True: # nodry is True means it's for real
-                        command=f"mkdir -p {image_path} 2> /dev/null; rsync -aHvR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {image_path}/ >> '{self.output}'"
+                        command=f"mkdir -p {shlex.quote(image_path)} 2> /dev/null; rsync -aHvR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {shlex.quote(image_path)}/ >> '{self.output}'"
                     else:
-                        command=f"mkdir -p {image_path} 2> /dev/null; rsync -aHvnR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {image_path}/ >> '{self.output}'"
+                        command=f"mkdir -p {shlex.quote(image_path)} 2> /dev/null; rsync -aHvnR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {shlex.quote(image_path)}/ >> '{self.output}'"
                     self.logger.info(command)
                     message,exit_code = Helper().runcommand(command,True,3600)
                     self.logger.debug(f"exit_code = {exit_code}")
         else:
             if nodry is True: # nodry is True means it's for real
-                command=f"mkdir -p {image_path}/ 2> /dev/null; rsync -aHv --numeric-ids --delete-after {exclude_string} {node}:/* {image_path}/ > '{self.output}'"
+                command=f"mkdir -p {shlex.quote(image_path)}/ 2> /dev/null; rsync -aHv --numeric-ids --delete-after {exclude_string} {node}:/* {shlex.quote(image_path)}/ > '{self.output}'"
             else:
-                command=f"mkdir -p {image_path}/ 2> /dev/null; rsync -aHvn --numeric-ids --delete-after {exclude_string} {node}:/* {image_path}/ > '{self.output}'"
+                command=f"mkdir -p {shlex.quote(image_path)}/ 2> /dev/null; rsync -aHvn --numeric-ids --delete-after {exclude_string} {node}:/* {shlex.quote(image_path)}/ > '{self.output}'"
             self.logger.info(command)
             message,exit_code = Helper().runcommand(command,True,3600)
 

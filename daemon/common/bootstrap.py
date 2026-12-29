@@ -752,6 +752,21 @@ def default_redfishsetup(parser=None):
     return redfishsetup, redfishaccount
 
 
+def restrict_database_files():
+    """
+    SQLite gives the wal and shm the mode of the database only when it creates them.
+    """
+    if CONSTANT['DATABASE']['DRIVER'] not in ('SQLite', 'SQLite3'):
+        return
+    for suffix in ('', '-wal', '-shm'):
+        try:
+            os.chmod(f"{CONSTANT['DATABASE']['DATABASE']}{suffix}", 0o600)
+        except FileNotFoundError:
+            pass
+        except OSError as exp:
+            LOGGER.error(f'Could not set the mode of the database file: {exp}')
+
+
 def validate_bootstrap():
     """
     The main method should be called from outside.
@@ -799,6 +814,7 @@ def validate_bootstrap():
         return False
 
     LOGGER.info('######################### Other startup checks ########################')
+    restrict_database_files()
     verify_and_set_beacon()
     legacy_and_forward_fixes()
     migrate_switch_interfaces()

@@ -32,7 +32,6 @@ __status__      = 'Development'
 
 import os
 import signal
-import shlex
 import sys
 import subprocess
 import pwd
@@ -120,18 +119,6 @@ class Helper(object):
         if return_exit_code:
             return output,exit_code
         return output
-
-
-    def unquoted(self, value):
-        """
-        What a shell made of the quotes and backslashes in one word, and nothing else: the
-        word is not split and nothing in it is expanded. ValueError on a quote left open.
-        """
-        lexer = shlex.shlex(value, posix=True)
-        lexer.whitespace = ''
-        lexer.whitespace_split = True
-        lexer.commenters = ''
-        return ''.join(lexer)
 
 
     def proc_start_time(self, pid):

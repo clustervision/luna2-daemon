@@ -31,9 +31,8 @@ __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
 import shlex
-import subprocess
-
 from utils.log import Log
+from utils.helper import Helper
 
 
 class Plugin():
@@ -55,13 +54,9 @@ class Plugin():
         # file_to_remove is the file that needs to be removed
         message = 'No file found'
         if files_path and file_to_remove:
-            command = ['rm', '-f', '--', file_to_remove]
-            self.logger.info(f"I will run: {shlex.join(command)} in {files_path}")
-            try:
-                done = subprocess.run(command, cwd=files_path, capture_output=True, timeout=300)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                return False, error
-            message = (done.stdout, done.stderr)
-            if done.returncode == 0:
+            command = f"cd {files_path} && rm -f -- {shlex.quote(file_to_remove)}"
+            self.logger.info(f"I will run: {command}")
+            message, exit_code = Helper().runcommand(command, True, 300)
+            if exit_code == 0:
                 return True, message
         return False, message

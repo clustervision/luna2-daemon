@@ -311,7 +311,8 @@ class Authentication():
                 node = Database().get_record(table='node', where=f"name = '{nodename}'")
                 if node:
                     if 'tpm_sha256' in node[0]:
-                        if request_data['tpm_sha256'] == node[0]['tpm_sha256']:
+                        # null matches a node that has no value stored: nothing proves nothing
+                        if request_data['tpm_sha256'] is not None and request_data['tpm_sha256'] == node[0]['tpm_sha256']:
                             create_token=True
                         else:
                             response = {'message' : 'invalid TPM information'}

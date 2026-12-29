@@ -390,3 +390,15 @@ def test_the_install_token_still_reports_every_state(bare):
     for state in ('install.setupbmc', 'install.success', 'install.booted'):
         assert report(token, state=state) == 204, state
     assert report(token, state='install.error', status='disk') == 204
+
+
+def test_with_security_on_a_null_tpm_value_is_no_proof(bare):
+    """a node without a stored value: null equals that, and would hand out its token to anyone"""
+    from utils.database import Database
+    Database().update('cluster', [{'column': 'security', 'value': '1'}], [{'column': 'name', 'value': 'trinity'}])
+    code, answer = post('/tpm/node001', tpm_sha256=None)
+    assert code == 401 and 'token' not in answer, answer
+    Database().update('node', [{'column': 'tpm_sha256', 'value': 'ab12'}], [{'column': 'name', 'value': 'node001'}])
+    assert post('/tpm/node001', tpm_sha256=None)[0] == 401
+    code, answer = post('/tpm/node001', tpm_sha256='ab12')
+    assert code == 200 and 'token' in answer, answer

@@ -5,10 +5,11 @@
 # Copyright (C) 2026  ClusterVision Solutions b.v.
 
 """
-The TPM key of a node on /tpm, with security off: a node that offers a key is challenged,
+The TPM key of a node on /tpm. With security off a node that offers a key is challenged,
 a proven key is stored at first use, and after that a sign-in without proof or with another
-key is reported in the audit trail. Nothing here refuses a node that gets a token without
-it. A P-256 key made here stands in for the TPM.
+key is reported in the audit trail: nothing refuses a node that gets a token without it.
+With security on the stored key decides, and a node with nothing stored has to prove one.
+A P-256 key made here stands in for the TPM.
 """
 
 import json
@@ -24,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt import decode, encode
 
 from cases.route_requirements_cases import app as routes_app
-from test_tpm_node_account import ADMIN_PASSWORD, NODE_PASSWORD, DAEMON, audit, bare, cluster  # noqa: F401 - fixtures
+from test_tpm_node_account import ADMIN_PASSWORD, NODE_PASSWORD, DAEMON, admin_token, audit, bare, cluster  # noqa: F401 - fixtures
 
 pytest.importorskip('base.authentication')
 
@@ -262,21 +263,6 @@ def test_without_a_key_in_the_body_the_answer_and_the_node_are_as_before(cluster
     assert Database().get_record(table='node') == before and node_writes == [] and audit == []
 
 
-def test_with_security_on_a_key_in_the_body_changes_nothing(cluster, audit):
-    """guard: that branch compares the stored PCR value and does no more"""
-    from utils.database import Database
-    private, public = keypair()
-    Database().update('cluster', [{'column': 'security', 'value': 1}], [{'column': 'name', 'value': 'trinity'}])
-    Database().update('node', [{'column': 'tpm_sha256', 'value': 'a' * 64}], [{'column': 'name', 'value': 'node001'}])
-    for body in ({'tpm_pubkey': public}, {'tpm_pubkey': public, 'tpm_challenge': challenge_for(),
-                                          'tpm_signature': sign(private, challenge_for())}):
-        code, answer = post('/tpm/node001', tpm_sha256='a' * 64, **body)
-        assert code == 200 and set(answer) == {'token'} and is_node_token(answer), answer
-        code, answer = post('/tpm/node001', tpm_sha256='b' * 64, **body)
-        assert code == 401 and 'token' not in answer and 'challenge' not in answer, answer
-    assert stored() is None and audit == []
-
-
 def test_a_wrong_password_gets_no_challenge(cluster):
     """guard: the account is checked first, and an unknown node gets nothing either"""
     _, public = keypair()
@@ -360,3 +346,286 @@ def test_a_node_token_cannot_write_the_key(cluster):
                                                    content_type='application/json', headers={'x-access-tokens': token})
         assert response.status_code == 403, response.data
     assert stored() == public
+
+
+# Security on: the key decides.
+
+STRING = 'a' * 64
+CLEAR = "luna node change node001 --tpm_pubkey '' clears the stored key"
+NO_TPM = 'the node needs a TPM 2.0 and an image that offers and proves its key'
+
+
+def refusal(reason, fix=CLEAR):
+    return {'message': f'Security is on and node001 has not proven its TPM key ({reason}); {fix}'}
+
+
+def set_node(node='node001', **columns):
+    from utils.database import Database
+    Database().update('node', [{'column': column, 'value': value} for column, value in columns.items()],
+                      [{'column': 'name', 'value': node}])
+
+
+def set_security(value):
+    from utils.database import Database
+    Database().update('cluster', [{'column': 'security', 'value': value}], [{'column': 'name', 'value': 'trinity'}])
+
+
+@pytest.fixture
+def secure(cluster):
+    set_security(1)
+    return cluster
+
+
+def test_a_stored_key_gets_the_token_with_its_proof_alone(secure, audit, node_writes):
+    """no account, and a TPM string that changed after a BIOS update does not refuse it"""
+    private, public = keypair()
+    set_node(tpm_pubkey=public, tpm_sha256=STRING)
+    del node_writes[:]
+    challenge = challenge_for()
+    code, answer = post('/tpm/node001', tpm_sha256='b' * 64, tpm_pubkey=public, tpm_challenge=challenge,
+                        tpm_signature=sign(private, challenge))
+    assert code == 200 and set(answer) == {'token'} and is_node_token(answer), answer
+    assert audit == [] and node_writes == [] and stored() == public
+
+
+def test_a_stored_key_offered_without_signature_gets_the_challenge(secure):
+    _, public = keypair()
+    set_node(tpm_pubkey=public, tpm_sha256=STRING)
+    code, answer = post('/tpm/node001', tpm_sha256=STRING, tpm_pubkey=public)
+    assert code == 200 and set(answer) == {'challenge'}, answer
+    assert decode(answer['challenge'], 'test', algorithms=['HS256'], audience='tpm-challenge')['node'] == 'node001'
+
+
+@pytest.mark.parametrize('case, reason', [
+    ('no key', 'no proof'),
+    ('another key', 'other key'),
+    ('challenge of another node', 'proof failed: ValueError: the challenge is for another node'),
+])
+def test_a_stored_key_refuses_everything_but_its_proof(secure, audit, case, reason):
+    """the matching TPM string and the account no longer count for a node with a key"""
+    private, public = keypair()
+    set_node(tpm_pubkey=public, tpm_sha256=STRING)
+    body = {'tpm_sha256': STRING, **NODE_ACCOUNT}
+    if case == 'another key':
+        other, offered = keypair()
+        challenge = challenge_for()
+        body.update(tpm_pubkey=offered, tpm_challenge=challenge, tpm_signature=sign(other, challenge))
+    elif case == 'challenge of another node':
+        challenge = challenge_for('node002')
+        body.update(tpm_pubkey=public, tpm_challenge=challenge, tpm_signature=sign(private, challenge))
+    code, answer = post('/tpm/node001', **body)
+    assert code == 401, answer
+    assert answer == refusal(reason)
+    assert outcomes(audit) == [('refused', '/tpm/node001', 401)] and audit[0]['detail'] == answer['message']
+    assert stored() == public
+
+
+@pytest.mark.parametrize('name', sorted(bad_proofs()))
+@pytest.mark.parametrize('registered', [False, True])
+def test_with_security_on_a_failed_proof_gets_no_token(secure, audit, name, registered):
+    """the class: every proof that fails, for a node with a stored key and for one with nothing stored"""
+    private, public, challenge, changes = bad_proofs()[name]
+    before = keypair()[1] if registered else None
+    set_node(tpm_pubkey=before, tpm_sha256='')
+    challenge = challenge or challenge_for()
+    body = {'tpm_pubkey': public, 'tpm_challenge': challenge, 'tpm_signature': sign(private, challenge), **changes}
+    code, answer = post('/tpm/node001', tpm_sha256='', **body, **NODE_ACCOUNT)
+    assert code == 401 and set(answer) == {'message'}, (name, answer)
+    start = 'Security is on and node001 has not proven its TPM key (proof failed: '
+    assert answer['message'].startswith(start) and answer['message'].endswith(CLEAR if registered else NO_TPM), answer
+    assert outcomes(audit) == [('refused', '/tpm/node001', 401)], name
+    assert stored() == before, f'{name}: the column changed'
+
+
+def test_a_stored_string_without_a_key_signs_in_as_before_and_is_reported(secure, audit, node_writes):
+    set_node(tpm_sha256=STRING)
+    del node_writes[:]
+    code, answer = post('/tpm/node001', tpm_sha256=STRING)
+    assert code == 200 and set(answer) == {'token'} and is_node_token(answer), answer
+    assert outcomes(audit) == [('TPM string only', '/tpm/node001', 200)]
+    assert node_writes == []
+
+
+def test_a_stored_string_is_checked_as_before(secure, audit):
+    """guard: the answers of the string check, to the letter"""
+    set_node(tpm_sha256=STRING)
+    for body in ({'tpm_sha256': 'b' * 64}, {'tpm_sha256': ''}, {'tpm_sha256': None},
+                 {'tpm_sha256': 'b' * 64, 'tpm_pubkey': keypair()[1]}):
+        assert post('/tpm/node001', **body, **NODE_ACCOUNT) == (401, {'message': {'message': 'invalid TPM information'}})
+    assert post('/tpm/node001', **NODE_ACCOUNT) == (401, {'message': 'no result'})
+    assert audit == [] and stored() is None
+
+
+def test_a_stored_string_with_a_proven_key_registers_the_key(secure, audit):
+    private, public = keypair()
+    set_node(tpm_sha256=STRING)
+    code, answer = post('/tpm/node001', tpm_sha256=STRING, tpm_pubkey=public)
+    assert code == 200 and set(answer) == {'challenge'}, answer
+    code, answer = post('/tpm/node001', tpm_sha256=STRING, tpm_pubkey=public, tpm_challenge=answer['challenge'],
+                        tpm_signature=sign(private, answer['challenge']))
+    assert code == 200 and is_node_token(answer), answer
+    assert stored() == public
+    assert outcomes(audit) == [('registered', '/tpm/node001', 200)]
+
+
+@pytest.mark.parametrize('case, reported', [('signed by another key', 'proof failed'), ('held', 'not registered')])
+def test_a_stored_string_still_gets_the_token_when_the_proof_fails(secure, audit, case, reported):
+    private, public = keypair()
+    signer = private
+    set_node(tpm_sha256=STRING)
+    if case == 'held':
+        from utils.database import Database
+        secure('node', name='node002', groupid=Database().get_record(table='group')[0]['id'], tpm_pubkey=public)
+    else:
+        signer = keypair()[0]
+    challenge = challenge_for()
+    code, answer = post('/tpm/node001', tpm_sha256=STRING, tpm_pubkey=public, tpm_challenge=challenge,
+                        tpm_signature=sign(signer, challenge))
+    assert code == 200 and set(answer) == {'token'} and is_node_token(answer), answer
+    assert outcomes(audit) == [(reported, '/tpm/node001', 200), ('TPM string only', '/tpm/node001', 200)]
+    assert stored() is None
+
+
+@pytest.mark.parametrize('string', [None, ''])
+@pytest.mark.parametrize('account', [NODE_ACCOUNT, INI_ACCOUNT])
+def test_nothing_stored_takes_the_account_and_a_proof_and_registers_the_key(secure, audit, string, account):
+    private, public = keypair()
+    set_node(tpm_sha256=string)
+    code, answer = post('/tpm/node001', tpm_sha256='', tpm_pubkey=public, **account)
+    assert code == 200 and set(answer) == {'challenge'}, answer
+    assert stored() is None
+    code, answer = proof(private, public, challenge=answer['challenge'], account={'tpm_sha256': '', **account})
+    assert code == 200 and set(answer) == {'token'} and is_node_token(answer), answer
+    assert stored() == public
+    assert outcomes(audit) == [('registered', '/tpm/node001', 200)]
+
+
+@pytest.mark.parametrize('string', [None, ''])
+def test_nothing_stored_and_a_proof_without_the_account_is_refused(secure, string):
+    private, public = keypair()
+    set_node(tpm_sha256=string)
+    code, answer = proof(private, public, account={'tpm_sha256': '', 'username': 'luna-node', 'password': 'Wr0ngGuess'})
+    assert code == 401, answer
+    assert answer == {'message': 'The node account luna-node is disabled or its password is incorrect'}
+    assert post('/tpm/node001', tpm_sha256='', tpm_pubkey=public, username='luna-node', password='Wr0ngGuess')[0] == 401
+    assert stored() is None
+
+
+@pytest.mark.parametrize('string', [None, ''])
+def test_nothing_stored_and_a_key_of_another_node_is_refused(secure, audit, string):
+    from utils.database import Database
+    private, public = keypair()
+    set_node(tpm_sha256=string)
+    secure('node', name='node002', groupid=Database().get_record(table='group')[0]['id'], tpm_pubkey=public)
+    code, answer = proof(private, public, account={'tpm_sha256': '', **NODE_ACCOUNT})
+    assert code == 401, answer
+    assert answer == refusal('not registered: the key is held by node002',
+                             "luna node change <node> --tpm_pubkey '' clears the key of the node that holds it")
+    assert outcomes(audit) == [('refused', '/tpm/node001', 401)] and audit[0]['detail'] == answer['message']
+    assert stored() is None and stored('node002') == public
+
+
+@pytest.mark.parametrize('string', [None, ''])
+@pytest.mark.parametrize('body', [{}, {'tpm_sha256': ''}, {'tpm_sha256': STRING}, {'tpm_pubkey': ''}])
+def test_nothing_stored_and_no_key_offered_is_refused(secure, audit, string, body):
+    """a node without a TPM, or with an image from before the proof: also an empty string that equals the stored one"""
+    set_node(tpm_sha256=string)
+    code, answer = post('/tpm/node001', **body, **NODE_ACCOUNT)
+    assert code == 401, answer
+    assert answer == refusal('no proof', NO_TPM)
+    assert outcomes(audit) == [('refused', '/tpm/node001', 401)] and audit[0]['detail'] == answer['message']
+    assert audit[0]['username'] == 'luna-node'
+
+
+@pytest.mark.parametrize('string, sent', [('', ''), (STRING, STRING)])
+def test_with_security_on_a_fault_in_the_key_check_refuses_and_is_logged(secure, monkeypatch, string, sent):
+    """storing the key failing stands in for any fault"""
+    from utils.database import Database
+    from utils.log import Log
+    logged = []
+    monkeypatch.setattr(Log.get_logger(), 'error', lambda message, *args, **kwargs: logged.append(str(message)))
+    private, public = keypair()
+    set_node(tpm_sha256=string)
+
+    def broken(self, table=None, row=None, where=None):
+        raise OSError('the database is gone')
+    monkeypatch.setattr(Database, 'update', broken)
+    code, answer = proof(private, public, account={'tpm_sha256': sent, **NODE_ACCOUNT})
+    assert code == 401, answer
+    assert answer == {'message': 'The TPM key check for node001 failed: see the log of the controller'}
+    assert [line for line in logged if 'node001' in line and 'the database is gone' in line], logged
+
+
+def test_with_security_on_an_unknown_node_gets_nothing(secure):
+    """guard"""
+    private, public = keypair()
+    for body in ({'tpm_sha256': STRING}, {'tpm_pubkey': public}):
+        assert post('/tpm/node999', **body, **NODE_ACCOUNT) == (401, {'message': {'message': 'invalid node'}})
+
+
+@pytest.mark.parametrize('columns', [{'tpm_pubkey': 'stored'}, {'tpm_sha256': STRING}, {'tpm_sha256': ''}, {}])
+def test_with_security_off_none_of_these_nodes_is_refused(cluster, columns):
+    """guard: what security on refuses or challenges gets its token with security off"""
+    set_node(**{column: keypair()[1] if value == 'stored' else value for column, value in columns.items()})
+    for body in ({}, {'tpm_sha256': ''}, {'tpm_sha256': 'b' * 64}):
+        code, answer = post('/tpm/node001', **body, **NODE_ACCOUNT)
+        assert code == 200 and is_node_token(answer), (columns, body, answer)
+
+
+# Switching security on says which nodes it refuses.
+
+@pytest.fixture
+def cluster_change(cluster, monkeypatch):
+    """as cluster: a change of it queues service work, which needs no service here"""
+    from unittest.mock import MagicMock
+    monkeypatch.setattr('base.cluster.Service', MagicMock())
+    return cluster
+
+
+def change_cluster(**fields):
+    return routes_app().test_client().post('/config/cluster', data=json.dumps({'config': {'cluster': fields}}),
+                                           content_type='application/json', headers={'x-access-tokens': admin_token()})
+
+
+def four_nodes(insert):
+    """node001 with nothing stored, and one each with an empty string, a string and a key"""
+    from utils.database import Database
+    group = Database().get_record(table='group')[0]['id']
+    insert('node', name='node002', groupid=group, tpm_sha256='')
+    insert('node', name='node003', groupid=group, tpm_sha256=STRING)
+    insert('node', name='node004', groupid=group, tpm_pubkey=keypair()[1])
+
+
+def security():
+    from utils.database import Database
+    return Database().get_record(table='cluster')[0]['security']
+
+
+def test_switching_security_on_counts_the_nodes_it_refuses(cluster_change):
+    four_nodes(cluster_change)
+    response = change_cluster(security='y')
+    assert response.status_code == 201, response.data
+    assert json.loads(response.data) == {'message': (
+        'Cluster updated; warning: 2 of 4 nodes have no TPM key stored and will be refused unless they prove one'
+        ' when they sign in; warning: 1 of 4 nodes sign in on their stored TPM string only')}
+    assert security() == 1, 'and the change goes ahead'
+
+
+def test_switching_security_on_names_the_nodes_on_a_string_alone(cluster_change):
+    set_node(tpm_sha256=STRING)
+    response = change_cluster(security='1')
+    assert response.status_code == 201, response.data
+    assert json.loads(response.data) == {
+        'message': 'Cluster updated; warning: 1 of 1 nodes sign in on their stored TPM string only'}
+
+
+def test_no_sentence_when_no_node_is_refused_or_security_does_not_go_on(cluster_change):
+    """guard: a plain update answers as before"""
+    four_nodes(cluster_change)
+    assert change_cluster(security='y').status_code == 201, 'the sentence is there to leave out'
+    assert (change_cluster(security='y').status_code, security()) == (204, 1), 'on to on'
+    assert (change_cluster(debug='y').status_code, security()) == (204, 1), 'another field, with security on'
+    assert (change_cluster(security='n').status_code, security()) == (204, 0), 'on to off'
+    for node in ('node001', 'node002', 'node003'):
+        set_node(node, tpm_pubkey=keypair()[1])
+    assert (change_cluster(security='y').status_code, security()) == (204, 1), 'off to on, every node has a key'

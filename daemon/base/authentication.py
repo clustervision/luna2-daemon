@@ -310,107 +310,123 @@ class Authentication():
         expiry_time = datetime.utcnow() + api_expiry
         api_key = CONSTANT['API']['SECRET_KEY']
 
-        status=False
-        response = 'no result'
-        create_token = False
-
         cluster = Database().get_record(table='cluster')
-        if cluster and 'security' in cluster[0] and cluster[0]['security']:
+        security = bool(cluster and 'security' in cluster[0] and cluster[0]['security'])
+        node = Database().get_record(table='node', where=f"name = '{nodename}'")
+        # with security on a stored key decides alone; without one a stored TPM string does, as
+        # before; a node with neither passes the account check and has to prove a key
+        key = security and node and node[0]['tpm_pubkey']
+        string = security and node and not key and node[0]['tpm_sha256']
+        if security:
             self.logger.info(f"cluster security = {cluster[0]['security']}")
-            if 'tpm_sha256' in request_data:
-                node = Database().get_record(table='node', where=f"name = '{nodename}'")
-                if node:
-                    if 'tpm_sha256' in node[0]:
-                        # null matches a node that has no value stored: nothing proves nothing
-                        if request_data['tpm_sha256'] is not None and request_data['tpm_sha256'] == node[0]['tpm_sha256']:
-                            create_token=True
-                        else:
-                            response = {'message' : 'invalid TPM information'}
-                    else:
-                        response = {'message' : 'node does not have TPM information'}
-                else:
-                    response = {'message' : 'invalid node'}
-        else:
-            forward_data={}
-            node_account = [user for user in User().node_accounts() if user['username'] == request_data.get('username')]
-            if 'username' in request_data and not node_account:
-                if request_data['username'] != CONSTANT['API']['USERNAME']:
-                    # a node signs in as the configuration-file account, never as a person:
-                    # the authentication chain is not consulted here, whatever the body names
-                    message = f"Username {request_data['username']} is not the configuration-file account"
-                    self.logger.warning(f'TPM auth for {nodename} refused: {message}')
-                    Audit().record(username=request_data['username'], method='POST', path=f'/tpm/{nodename}',
-                                   outcome='refused', code=401, detail=message)
-                    return False, message
-                forward_data['username']=request_data['username']
-            if 'password' in request_data:
-                forward_data['password']=request_data['password']
-            if node_account:
-                # its own digest decides, here: neither the chain nor get_token ever sees this account
-                fstatus = (Helper().make_bool(node_account[0]['enabled']) is True
-                           and User().verify(str(request_data.get('password') or ''), node_account[0]['password']))
-                fresponse = f"The node account {node_account[0]['username']} is disabled or its password is incorrect"
-                if fstatus is False:
-                    self.logger.warning(f'TPM auth for {nodename} refused: {fresponse}')
-                    Audit().record(userid=node_account[0]['id'], username=node_account[0]['username'], source='local',
-                                   method='POST', path=f'/tpm/{nodename}', outcome='refused', code=401, detail=fresponse)
-            else:
-                fstatus,fresponse = self.get_token(forward_data)
+        if string:
+            if 'tpm_sha256' not in request_data:
+                return False, 'no result'
+            if request_data['tpm_sha256'] != string:
+                return False, {'message' : 'invalid TPM information'}
+        elif not key:
+            fstatus, fresponse = self.node_login(request_data, nodename)
             if fstatus is False:
                 return fstatus, fresponse
-            node = Database().get_record(table='node', where=f"name = '{nodename}'")
-            if not node:
-                self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
-                return False, {'message': 'invalid node'}
-            # the key check reports and never refuses: a fault in it must not cost a node its token
-            try:
-                challenge = self.tpm_proof(request_data, node[0])
-            except Exception as exp:
-                self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
-                challenge = None
-            if challenge:
-                return True, challenge
-            # we do not enforce security. just return the token
-            # we store the string though - only a real one, and only when it changed.
-            # the write is local to the controller that answered, so one per boot
-            # keeps the node table differing between the controllers
-            tpm_sha256 = request_data.get('tpm_sha256')
-            if nodename and tpm_sha256:
-                node = Database().get_record(table='node', where=f"name = '{nodename}'")
-                if node and node[0]['tpm_sha256'] != tpm_sha256:
-                    where = [{"column": "name", "value": nodename}]
-                    row = [{"column": "tpm_sha256", "value": tpm_sha256}]
-                    Database().update('node', row, where)
-            create_token=True
+        if not node:
+            self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
+            return False, {'message': 'invalid node'}
+        required = security and not string
+        try:
+            challenge, outcome, detail = self.tpm_proof(request_data, node[0], required)
+        except Exception as exp:
+            if security:
+                self.logger.error(f'TPM key check for {nodename} failed, no token is issued with security on: {exp!r}')
+                return False, f'The TPM key check for {nodename} failed: see the log of the controller'
+            # with security off the check reports and never refuses: a fault in it costs no token
+            self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
+            challenge, outcome, detail = None, None, None
+        if challenge:
+            return True, challenge
+        if required and outcome not in (None, 'registered'):
+            if key:
+                fix = f"luna node change {nodename} --tpm_pubkey '' clears the stored key"
+            elif outcome == 'not registered':
+                fix = "luna node change <node> --tpm_pubkey '' clears the key of the node that holds it"
+            else:
+                fix = 'the node needs a TPM 2.0 and an image that offers and proves its key'
+            message = (f"Security is on and {nodename} has not proven its TPM key "
+                       f"({outcome}{': ' + detail if detail else ''}); {fix}")
+            self.logger.warning(f'TPM auth for {nodename} refused: {message}')
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
+                           outcome='refused', code=401, detail=message)
+            return False, message
+        if string and outcome != 'registered':
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
+                           outcome='TPM string only', code=200, detail='no TPM key is stored for the node')
+        # with security off we store the string - only a real one, and only when it changed.
+        # the write is local to the controller that answered, so one per boot
+        # keeps the node table differing between the controllers
+        tpm_sha256 = request_data.get('tpm_sha256')
+        if not security and tpm_sha256 and node[0]['tpm_sha256'] != tpm_sha256:
+            where = [{"column": "name", "value": nodename}]
+            row = [{"column": "tpm_sha256", "value": tpm_sha256}]
+            Database().update('node', row, where)
 
-        if create_token:
-            # A node authenticates here for provisioning only, so issue a token scoped to
-            # this node - the same shape the boot script embeds - rather than the admin
-            # token. provision_token_required then confines it to this node's own endpoints.
-            jwt_token = encode({'node': nodename, 'scope': 'provision', 'exp': expiry_time}, api_key, 'HS256')
-            self.logger.debug(f'Node token generated successfully, Token {jwt_token}')
-            status=True
-            response = {"token" : jwt_token}
-
+        # A node authenticates here for provisioning only, so issue a token scoped to
+        # this node - the same shape the boot script embeds - rather than the admin
+        # token. provision_token_required then confines it to this node's own endpoints.
+        jwt_token = encode({'node': nodename, 'scope': 'provision', 'exp': expiry_time}, api_key, 'HS256')
+        self.logger.debug(f'Node token generated successfully, Token {jwt_token}')
+        response = {"token" : jwt_token}
         self.logger.debug(f"my response: {response}")
-        return status, response
+        return True, response
 
 
-    def tpm_proof(self, request_data=None, node=None):
+    def node_login(self, request_data=None, nodename=None):
+        """
+        The account a node signs in with on /tpm: a node account, or the configuration-file one.
+        Output - False and the refusal, or the answer of get_token.
+        """
+        forward_data={}
+        node_account = [user for user in User().node_accounts() if user['username'] == request_data.get('username')]
+        if 'username' in request_data and not node_account:
+            if request_data['username'] != CONSTANT['API']['USERNAME']:
+                # a node signs in as the configuration-file account, never as a person:
+                # the authentication chain is not consulted here, whatever the body names
+                message = f"Username {request_data['username']} is not the configuration-file account"
+                self.logger.warning(f'TPM auth for {nodename} refused: {message}')
+                Audit().record(username=request_data['username'], method='POST', path=f'/tpm/{nodename}',
+                               outcome='refused', code=401, detail=message)
+                return False, message
+            forward_data['username']=request_data['username']
+        if 'password' in request_data:
+            forward_data['password']=request_data['password']
+        if node_account:
+            # its own digest decides, here: neither the chain nor get_token ever sees this account
+            fstatus = (Helper().make_bool(node_account[0]['enabled']) is True
+                       and User().verify(str(request_data.get('password') or ''), node_account[0]['password']))
+            fresponse = f"The node account {node_account[0]['username']} is disabled or its password is incorrect"
+            if fstatus is False:
+                self.logger.warning(f'TPM auth for {nodename} refused: {fresponse}')
+                Audit().record(userid=node_account[0]['id'], username=node_account[0]['username'], source='local',
+                               method='POST', path=f'/tpm/{nodename}', outcome='refused', code=401, detail=fresponse)
+        else:
+            fstatus,fresponse = self.get_token(forward_data)
+        return fstatus, fresponse
+
+
+    def tpm_proof(self, request_data=None, node=None, required=False):
         """
         The TPM key of a node: challenged when offered, checked against the stored one, and
-        stored at the first proof. It reports in the audit trail and refuses nobody.
-        Output - the challenge to answer with in place of the token, or None.
+        stored at the first proof. It reports in the audit trail and refuses nobody: with
+        required, what did not hold is left to the caller to refuse and report.
+        Output - the challenge to answer with in place of the token or None, the outcome, its detail.
         """
         name, stored, offered = node['name'], node['tpm_pubkey'], request_data.get('tpm_pubkey')
         api_key = CONSTANT['API']['SECRET_KEY']
         outcome, detail = None, None
         if not offered:
-            outcome = 'no proof' if stored else None
+            outcome = 'no proof' if stored or required else None
         elif 'tpm_signature' not in request_data:
             claims = {'aud': TPM_CHALLENGE_AUDIENCE, 'node': name, 'jti': token_hex(8),
                       'exp': datetime.utcnow() + timedelta(seconds=TPM_CHALLENGE_SECONDS)}
-            return {'challenge': encode(claims, api_key, 'HS256')}
+            return {'challenge': encode(claims, api_key, 'HS256')}, None, None
         else:
             try:
                 challenge = str(request_data.get('tpm_challenge'))
@@ -434,11 +450,11 @@ class Authentication():
                     Database().update('node', [{"column": "tpm_pubkey", "value": offered}],
                                       [{"column": "name", "value": name}])
                     outcome = 'registered'
-        if outcome:
+        if outcome and (outcome == 'registered' or not required):
             self.logger.info(f'TPM key of {name}: {outcome} {detail or ""}')
             Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{name}',
                            outcome=outcome, code=200, detail=detail)
-        return None
+        return None, outcome, detail
 
 
     def validate_token(self, request_data=None, request_headers=None):

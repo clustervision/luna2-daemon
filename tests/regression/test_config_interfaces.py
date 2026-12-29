@@ -230,3 +230,65 @@ def test_switch_interface_empty_ipaddress_clears_both_families(seed, constant, m
     assert ok is True
     assert not iprow()["ipaddress"]
     assert not iprow()["ipaddress_ipv6"]
+
+
+# --- a vlan is not a bond member -----------------------------------------------
+
+def _configure(seed, level, interface, **columns):
+    from utils.config import Config
+    if level == "node":
+        return Config().node_interface_config(seed["nodeid"], interface, **columns)
+    return Config().group_interface_config(seed["groupid"], interface, network=seed["network"], **columns)
+
+
+def _stored(level, interface):
+    from utils.database import Database
+    return Database().get_record(table=f"{level}interface", where=f'interface="{interface}"')
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("level", ["node", "group"])
+def test_a_bond_that_names_a_vlan_is_refused(seed, level):
+    """The vlans exist first; the bond that lists them is not stored."""
+    assert _configure(seed, level, "vlan1024.1", vlanid="1024", vlan_parent="ens192")[0]
+    assert _configure(seed, level, "vlan1024.2", vlanid="1024", vlan_parent="ens224")[0]
+    ok, message = _configure(seed, level, "bond0", bond_mode="balance-rr", bond_slaves="vlan1024.1,vlan1024.2")
+    assert not ok and "vlan vlan1024.1 can not be a bond member" in message
+    assert not _stored(level, "bond0")
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("level", ["node", "group"])
+def test_a_vlan_parent_on_a_bond_member_is_refused(seed, level):
+    """The bond exists first; neither a new member row nor an existing one becomes a vlan."""
+    assert _configure(seed, level, "bond0", bond_mode="balance-rr", bond_slaves="vlan1024.1,ens224")[0]
+    assert _configure(seed, level, "ens224")[0]
+    for member in ("vlan1024.1", "ens224"):
+        ok, message = _configure(seed, level, member, vlanid="1024", vlan_parent="ens192")
+        assert not ok and f"vlan {member} can not be a bond member" in message
+    assert not _stored(level, "vlan1024.1") and not _stored(level, "ens224")[0]["vlanid"]
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("level", ["node", "group"])
+def test_vlans_on_a_bond_are_still_accepted(seed, level):
+    """A bond with a vlan id of its own, itself among its members, and a vlan on top of a bond."""
+    assert _configure(seed, level, "BOOTIF", vlanid="400", bond_mode="802.3ad", bond_slaves="BOOTIF,ens2")[0]
+    assert _configure(seed, level, "BOOTIF", vlanid="401", bond_slaves="BOOTIF,ens3")[0]
+    assert _configure(seed, level, "bond0", bond_mode="802.3ad", bond_slaves="ens4,ens5")[0]
+    assert _configure(seed, level, "vlan300", vlanid="300", vlan_parent="bond0")[0]
+    assert _stored(level, "BOOTIF")[0]["vlanid"] == "401" and _stored(level, "vlan300")[0]["vlan_parent"] == "bond0"
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("level", ["node", "group"])
+@pytest.mark.parametrize("vlan_parent", [None, "ens4"])
+@pytest.mark.parametrize("bond_first", [True, False])
+def test_a_port_with_a_vlan_id_of_its_own_stays_a_bond_member(seed, level, vlan_parent, bond_first):
+    """Only a vlan on another interface is refused; a port that carries the vlan itself is accepted as before."""
+    port = ("ens4", {"vlanid": "300", "vlan_parent": vlan_parent})
+    bond = ("bond0", {"bond_mode": "802.3ad", "bond_slaves": "ens4,ens5"})
+    for interface, columns in (bond, port) if bond_first else (port, bond):
+        ok, message = _configure(seed, level, interface, **columns)
+        assert ok, message
+    assert _stored(level, "ens4")[0]["vlanid"] == "300" and _stored(level, "bond0")

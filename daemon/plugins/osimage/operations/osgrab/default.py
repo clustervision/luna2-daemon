@@ -30,6 +30,9 @@ __maintainer__  = 'Antoine Schonewille'
 __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
+import shlex
+import subprocess
+
 from utils.log import Log
 from utils.helper import Helper
 from utils.kernels import newest_kernel
@@ -50,15 +53,31 @@ class Plugin():
         # so a site's plugin with the old grab signature is still called
         self.output = '/tmp/osgrab.out'
 
+    def rsync(self, arguments, mode):
+        """
+        Run rsync with its output in self.output. Each argument reaches rsync as it is:
+        no shell reads the image path or the filters. Returns what runcommand returns.
+        """
+        command = ['rsync'] + arguments
+        self.logger.info(f"{shlex.join(command)} [output to {self.output}]")
+        try:
+            with open(self.output, mode, encoding='utf-8') as output:
+                done = subprocess.run(command, stdout=output, stderr=subprocess.PIPE)
+        except OSError as error:
+            return (b'', error), 1
+        return (b'', done.stderr), done.returncode
+
     def grab(self,osimage,image_path,node,grab_filesystems=[],grab_exclude=[],nodry=False):
 
         # let's build the rsync command line parameters
-        excludes=[]
-        exclude_string=""
-        if len(grab_exclude)>0:
-            for ex in grab_exclude:
-                excludes.append(f"--exclude={ex}")
-            exclude_string=' '.join(excludes)
+        # a filter written for the shell that used to read it keeps its meaning
+        try:
+            excludes=[f"--exclude={Helper().unquoted(ex)}" for ex in grab_exclude]
+            grab_filesystems=[Helper().unquoted(grab) for grab in grab_filesystems]
+        except ValueError as error:
+            return False,f"{error} in the filters {grab_filesystems} {grab_exclude}"
+        dry = [] if nodry is True else ['-n'] # nodry is True means it's for real
+        subprocess.run(['mkdir', '-p', image_path], stderr=subprocess.DEVNULL, check=False)
 
         self.logger.debug(f"excludes = {excludes}, grab_filesystems = {grab_filesystems}, grab_exclude = {grab_exclude}")
         exit_code,message=1,None
@@ -67,21 +86,12 @@ class Plugin():
             exit_code=0
             for grab in grab_filesystems:
                 if exit_code == 0:
-                    command=None
-                    if nodry is True: # nodry is True means it's for real
-                        command=f"mkdir -p {image_path} 2> /dev/null; rsync -aHvR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {image_path}/ >> '{self.output}'"
-                    else:
-                        command=f"mkdir -p {image_path} 2> /dev/null; rsync -aHvnR --numeric-ids --one-file-system --delete-after {exclude_string} {node}:/.{grab} {image_path}/ >> '{self.output}'"
-                    self.logger.info(command)
-                    message,exit_code = Helper().runcommand(command,True,3600)
+                    message,exit_code = self.rsync(['-aHvR'] + dry + ['--numeric-ids', '--one-file-system', '--delete-after']
+                                                   + excludes + [f"{node}:/.{grab}", f"{image_path}/"], 'a')
                     self.logger.debug(f"exit_code = {exit_code}")
         else:
-            if nodry is True: # nodry is True means it's for real
-                command=f"mkdir -p {image_path}/ 2> /dev/null; rsync -aHv --numeric-ids --delete-after {exclude_string} {node}:/* {image_path}/ > '{self.output}'"
-            else:
-                command=f"mkdir -p {image_path}/ 2> /dev/null; rsync -aHvn --numeric-ids --delete-after {exclude_string} {node}:/* {image_path}/ > '{self.output}'"
-            self.logger.info(command)
-            message,exit_code = Helper().runcommand(command,True,3600)
+            message,exit_code = self.rsync(['-aHv'] + dry + ['--numeric-ids', '--delete-after']
+                                           + excludes + [f"{node}:/*", f"{image_path}/"], 'w')
 
         if exit_code != 0:
             if len(message) > 0:

@@ -51,6 +51,9 @@ REG_EXP = {
     'name': { 'regexp': r'^[a-zA-Z0-9\-\.\_\ ]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\' and \'.\'' },
     'artefactfile': { 'regexp': r'^[a-zA-Z0-9\-\.\_\+]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, \'-\', \'_\', \'.\' and \'+\'' },
     'filename': { 'regexp': r'^[a-zA-Z0-9\-\.\_\+\ ]+$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\', \'.\' and \'+\'' },
+    # what a pack names its files: an image name, which may hold whitespace, and a kernel
+    # version, which may hold '+'. empty clears, and a firmware entry may have no file
+    'filenameandclear': { 'regexp': r'^([a-zA-Z0-9\-\.\_\+\ ]+)?$', 'error': 'combination of characters a-z A-Z, numbers 0-9, whitespace, \'-\', \'_\', \'.\' and \'+\'' },
     # anchored as a whole: the earlier '^[...]+|$' was an alternation whose first
     # branch had no end anchor, so any value starting with a valid character passed
     # whatever followed it - a quote included - on every field using this rule
@@ -151,6 +154,9 @@ MATCH = {
     'scope': 'profilescope',
     'object_type': 'strictname',
     'file': 'artefactfile',
+    'imagefile': 'filenameandclear',
+    'kernelfile': 'filenameandclear',
+    'initrdfile': 'filenameandclear',
     'osimagetag': 'tagandclear',
     'roles': 'loosecsv',
     'scripts': 'loosecsv',
@@ -296,11 +302,25 @@ def validate_name(function):
     return decorator
 
 
+def without_missing_marks(images=None):
+    """
+    A file that is not on disk is shown as !!name!!, and an edit form sends back what it
+    was shown. The marks come off here, for images only, and the rule judges the name.
+    """
+    records = images.values() if isinstance(images, dict) else images if isinstance(images, list) else []
+    for record in records:
+        for field in ('imagefile', 'kernelfile', 'initrdfile'):
+            if isinstance(record, dict) and isinstance(record.get(field), str):
+                record[field] = re.sub(r'^(!!)+(.*?)(!!)+$', r'\2', record[field])
+
+
 def parse_dict(data=None):
     """
     This method will parse the dictionary.
     """
     for item in data.keys():
+        if item in ('osimage', 'osimagetag'):
+            without_missing_marks(data[item])
         data[item] = parse_item(data[item],item)
     return data
 

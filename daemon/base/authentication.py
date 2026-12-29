@@ -33,7 +33,12 @@ import logging
 from time import time
 from datetime import datetime, timedelta
 from re import search
+from base64 import b64decode
+from secrets import token_hex
 from jwt import encode, decode, exceptions
+from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, SECP256R1, EllipticCurvePublicKey
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 from utils.log import Log
 from utils.database import Database
 from base.user import User
@@ -50,6 +55,11 @@ TOKEN_GATED_EXTENSIONS = ('.gz', '.tar', '.bz', '.bz2', '.torrent')
 # The audience of the token post-boot keeps on a node's disk. A decode that names no
 # audience refuses a token that has one, so only the status route can take it.
 POST_BOOT_AUDIENCE = 'luna-post-boot'
+
+# The audience of the challenge a node signs with its TPM key: as above, no decode that
+# takes a token takes a challenge. A node has TPM_CHALLENGE_SECONDS to answer one.
+TPM_CHALLENGE_AUDIENCE = 'tpm-challenge'
+TPM_CHALLENGE_SECONDS = 120
 
 # How long after a password login its token may be renewed, when [API] RENEW says nothing.
 RENEW_DEFAULT = 7*24*60*60
@@ -348,9 +358,18 @@ class Authentication():
                 fstatus,fresponse = self.get_token(forward_data)
             if fstatus is False:
                 return fstatus, fresponse
-            if not Database().get_record(table='node', where=f"name = '{nodename}'"):
+            node = Database().get_record(table='node', where=f"name = '{nodename}'")
+            if not node:
                 self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
                 return False, {'message': 'invalid node'}
+            # the key check reports and never refuses: a fault in it must not cost a node its token
+            try:
+                challenge = self.tpm_proof(request_data, node[0])
+            except Exception as exp:
+                self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
+                challenge = None
+            if challenge:
+                return True, challenge
             # we do not enforce security. just return the token
             # we store the string though - only a real one, and only when it changed.
             # the write is local to the controller that answered, so one per boot
@@ -375,6 +394,51 @@ class Authentication():
 
         self.logger.debug(f"my response: {response}")
         return status, response
+
+
+    def tpm_proof(self, request_data=None, node=None):
+        """
+        The TPM key of a node: challenged when offered, checked against the stored one, and
+        stored at the first proof. It reports in the audit trail and refuses nobody.
+        Output - the challenge to answer with in place of the token, or None.
+        """
+        name, stored, offered = node['name'], node['tpm_pubkey'], request_data.get('tpm_pubkey')
+        api_key = CONSTANT['API']['SECRET_KEY']
+        outcome, detail = None, None
+        if not offered:
+            outcome = 'no proof' if stored else None
+        elif 'tpm_signature' not in request_data:
+            claims = {'aud': TPM_CHALLENGE_AUDIENCE, 'node': name, 'jti': token_hex(8),
+                      'exp': datetime.utcnow() + timedelta(seconds=TPM_CHALLENGE_SECONDS)}
+            return {'challenge': encode(claims, api_key, 'HS256')}
+        else:
+            try:
+                challenge = str(request_data.get('tpm_challenge'))
+                if decode(challenge, api_key, algorithms=['HS256'], audience=TPM_CHALLENGE_AUDIENCE).get('node') != name:
+                    raise ValueError('the challenge is for another node')
+                key = load_der_public_key(b64decode(offered, validate=True))
+                if not isinstance(key, EllipticCurvePublicKey) or not isinstance(key.curve, SECP256R1):
+                    raise ValueError('not a P-256 key')
+                key.verify(b64decode(request_data['tpm_signature'], validate=True), challenge.encode(), ECDSA(SHA256()))
+            except Exception as exp:
+                outcome, detail = 'proof failed', f'{type(exp).__name__}: {exp}'
+            else:
+                # strict base64 by now, so safe in a query; a key held by another node is a copy
+                holder = [] if stored else Database().get_record(table='node', where=f"tpm_pubkey = '{offered}'")
+                if stored:
+                    outcome = None if stored == offered else 'other key'
+                elif holder:
+                    outcome, detail = 'not registered', f"the key is held by {holder[0]['name']}"
+                else:
+                    # local to the controller that answered, as tpm_sha256 is
+                    Database().update('node', [{"column": "tpm_pubkey", "value": offered}],
+                                      [{"column": "name", "value": name}])
+                    outcome = 'registered'
+        if outcome:
+            self.logger.info(f'TPM key of {name}: {outcome} {detail or ""}')
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{name}',
+                           outcome=outcome, code=200, detail=detail)
+        return None
 
 
     def validate_token(self, request_data=None, request_headers=None):

@@ -30,10 +30,12 @@ __email__       = 'sumit.sharma@clustervision.com'
 __status__      = 'Development'
 
 import logging
+import os
 from time import time
 from datetime import datetime, timedelta
-from re import search
+from re import search, split, sub
 from base64 import b64decode
+from urllib.parse import unquote_to_bytes
 from secrets import token_hex
 from jwt import encode, decode, exceptions
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, SECP256R1, EllipticCurvePublicKey
@@ -45,11 +47,12 @@ from base.user import User
 from utils.helper import Helper
 from utils.audit import Audit
 from common.constant import CONSTANT
+from common.validate_input import control_char_re
 
 # Files with these extensions are handed out by the file server only with a token;
-# anything else is served to whoever can reach the port. OS images wear these and
-# are fetched by an installer that has a token, which is why the line sits where
-# it does. Kept here, where it is enforced, and read by whatever else must agree.
+# anything else is served to whoever can reach the port, unless it is an OS image:
+# the database says what is one, not the name. Kept here, where it is enforced,
+# and read by whatever else must agree.
 TOKEN_GATED_EXTENSIONS = ('.gz', '.tar', '.bz', '.bz2', '.torrent')
 
 # The audience of the token post-boot keeps on a node's disk. A decode that names no
@@ -63,6 +66,21 @@ TPM_CHALLENGE_SECONDS = 120
 
 # How long after a password login its token may be renewed, when [API] RENEW says nothing.
 RENEW_DEFAULT = 7*24*60*60
+
+
+def served_file(uri=None):
+    """
+    The file below /files the web server serves for a raw request target, read as nginx
+    reads it: no query string or fragment, decoded once, slashes merged, dots resolved.
+    Output - the name below /files, or None when the target is no file there.
+    """
+    path = split(r'[?#]', str(uri), maxsplit=1)[0]
+    if not path.startswith('/') or search(r'%(?![0-9A-Fa-f]{2})|%00', path):
+        return None
+    # the header arrives as latin-1: raw bytes and their percent-encoding are one name
+    path = unquote_to_bytes(path.encode('latin-1', 'replace')).decode('utf-8', 'replace')
+    path = os.path.normpath('/' + path.lstrip('/'))
+    return path[len('/files/'):] if path.startswith('/files/') else None
 
 
 class Authentication():
@@ -459,51 +477,75 @@ class Authentication():
 
     def validate_token(self, request_data=None, request_headers=None):
         """
-        This method will provide a PyJWT encoded token for a node.
+        This method will tell the web server whether it may hand out the file it was asked for.
+        Output - True and "Go", or False and the reason. - Antoine dec 2026
+        """
+        uri = request_headers.get('X-Original-URI')
+        self.logger.debug(f"Auth request made for {uri}")
+        if not uri:
+            return False, "Missing request uri"
+        filename = served_file(uri)
+        if filename is None:
+            self.logger.error(f'No file below /files in request {uri}.')
+            return False, "Invalid request uri"
+        return self.file_access(filename, request_headers)
+
+
+    def file_access(self, filename=None, request_headers=None):
+        """
+        Whether a file below the files directory is handed out: the one decision for the
+        web server and for the daemon's own route. An OS image goes to a node and to the
+        configuration-file account only, whatever its name looks like.
+        Output - True and "Go", or False and the reason.
         """
         # since some files are requested during early boot stage where no token is available
         # (think: PXE+kernel+ramdisk)
-        # we do enforce authentication for specific files. .bz2 + .torrent
-        # are most likely the images.
-        auth_ext = TOKEN_GATED_EXTENSIONS
+        # we do enforce authentication for specific extensions only, and for every OS image.
+        name = os.path.normpath('/' + filename.lstrip('/'))
+        # a line break in a name would start a line of its own in a log
+        shown = control_char_re.sub(lambda char: repr(char.group())[1:-1], name[1:])
+        result = search(r"^.+(\..[^.]+)", name)
+        ext = result.group(1) if result else None
+        http_token = request_headers.get('x-access-tokens')
+        claims, reason = None, "A valid token is missing"
+        if http_token:
+            try:
+                claims = decode(http_token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256'])
+            except exceptions.InvalidTokenError as exp:
+                self.logger.error(f'Token is invalid for request {shown}. {exp}')
+                reason = "Token is invalid"
+        # nodes fetch their image by the thousand: these two tokens cost no lookup
+        if claims and (claims.get('scope') == 'provision' or claims.get('id') == 0):
+            return True, "Go"
+        if claims is None and ext in TOKEN_GATED_EXTENSIONS:
+            self.logger.error(f'{reason} for request {shown}.')
+            return False, reason
+        image = self.osimage_file(name)
+        if image is None:
+            return False, "The OS images could not be read"
+        if image and claims:
+            reason = f"{shown} is an OS image: only a node and the configuration-file account download it"
+            Audit().record(userid=claims.get('id'), method='GET', path=f'/files/{shown}',
+                           outcome='refused', code=401, detail=reason)
+        if image:
+            self.logger.error(f'{reason} for request {shown}.')
+            return False, reason
+        return True, "Go"
 
-        status=False
-        http_token, uri, ext = None, None, None
-        needs_auth = False
-        if 'X-Original-URI' in request_headers:
-            uri = request_headers['X-Original-URI']
-        self.logger.debug(f"Auth request made for {uri}")
-        if uri:
-            result = search(r"^.+(\..[^.]+)(\?|\&|;|#)?", uri)
-            if result:
-                ext = result.group(1)
-                if ext in auth_ext:
-                    self.logger.debug(f"We enforce authentication for file extension = [{ext}]")
-                    needs_auth=True
-        else:
-            status=False
-            return status, "Missing request uri"
 
-        if not needs_auth:
-            status=True
-            return status, "Go"
-
-        if 'x-access-tokens' in request_headers:
-            http_token = request_headers['x-access-tokens']
-        if not http_token:
-            self.logger.error(f'A valid token is missing for request {uri}.')
-            status=False
-            return status, "A valid token is missing"
-        try:
-            decode(http_token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256']) # Decode
-        except exceptions.DecodeError:
-            self.logger.error(f'Token is invalid for request {uri}.')
-            status=False
-            return status, "Token is invalid"
-        except exceptions.ExpiredSignatureError:
-            self.logger.error(f'Expired Signature Error for request {uri}.')
-            status=False
-            return status, "Token is invalid"
-        self.logger.info(f"Valid authentication for extension [{ext}] - Go!")
-        status=True
-        return status, "Go"
+    def osimage_file(self, name=None):
+        """
+        Whether a resolved name is the file of an OS image: one an image or a tag names, or one
+        still waiting for its clean-up, and the torrent or the half-synced copy of such a file.
+        Output - True or False, or None when the database did not answer: unknown is not open.
+        """
+        # one query, and the name stays out of it: it comes from the request
+        rows = Database().get_record_query(
+            "SELECT imagefile FROM osimage UNION SELECT imagefile FROM osimagetag "
+            "UNION SELECT param FROM queue WHERE task = 'cleanup_old_provisioning'")
+        if rows is None:
+            return None
+        images = {row['imagefile'] for row in rows}
+        # as utils/request.py names the copy it is still downloading from the other controller
+        name = sub(r'\.part-\d+-[0-9a-f]{8}$', '', name[1:])
+        return bool(name) and (name in images or name.removesuffix('.torrent') in images)

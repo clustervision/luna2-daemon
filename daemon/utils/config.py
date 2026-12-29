@@ -1625,6 +1625,19 @@ class Config(object):
         return False, message
 
 
+    def vlan_as_bond_member(self, level, level_id, interface_name, bond_slaves, parent):
+        """Return the vlan that would become a bond member, whichever of the two is configured first."""
+        members = (bond_slaves or '').replace(' ', ',').split(',')
+        where = f"{level}id = '{level_id}' AND interface != '{interface_name}'"
+        others = Database().get_record(table=f'{level}interface', where=where)
+        for other in others or []:
+            if other['interface'] in members and other['vlan_parent'] not in (None, '', other['interface']):
+                return other['interface']
+            if parent and interface_name in (other['bond_slaves'] or '').split(','):
+                return interface_name
+        return None
+
+
     def node_interface_config(self, nodeid=None, interface_name=None, macaddress=None, mtu=None, vlanid=None, vlan_parent=None, bond_mode=None, bond_slaves=None, options=None):
         """
         This method will collect node interfaces and return configuration.
@@ -1651,6 +1664,16 @@ class Config(object):
         where_interface = f"nodeid = '{nodeid}' AND interface = '{interface_name}'"
         check_interface = Database().get_record(table='nodeinterface', where=where_interface)
 
+        # an interface that is its own vlan_parent is the parent, and the parent takes the MTU
+        parent = vlan_parent if vlan_parent != interface_name else None
+        stored_parent = check_interface[0]['vlan_parent'] if check_interface else None
+        if stored_parent == interface_name:
+            stored_parent = None
+
+        vlan = self.vlan_as_bond_member('node', nodeid, interface_name, bond_slaves, parent)
+        if vlan:
+            return False, f"vlan {vlan} can not be a bond member. Configure the vlan on top of the bond instead"
+
         if bond_slaves or bond_mode or vlan_parent or mtu:
             if check_interface:
                 if (bond_mode or bond_slaves) and check_interface[0]['vlan_parent']:
@@ -1668,13 +1691,15 @@ class Config(object):
                 elif bond_mode and (not bond_slaves) and not check_interface[0]['bond_slaves']:
                     message = "bonding requires a bond_mode and bond_slaves"
                     return False, message
-                elif check_interface[0]['vlan_parent'] and mtu:
-                    message = "MTU cannot be set on an interface with a vlan_parent"
+                elif stored_parent and mtu:
+                    message = "MTU cannot be set on an interface with a vlan_parent. "
+                    message += f"Set the MTU on parent interface {stored_parent}"
                     return False, message
-                elif vlan_parent and check_interface[0]['mtu']:
+                elif parent and check_interface[0]['mtu']:
                     my_interface['mtu'] = None # we clear the MTU as it's the parent who sets it
-            elif vlan_parent and mtu:
-                message = "MTU cannot be set on an interface with a vlan_parent"
+            elif parent and mtu:
+                message = "MTU cannot be set on an interface with a vlan_parent. "
+                message += f"Set the MTU on parent interface {parent}"
                 return False, message
             elif vlan_parent and not vlanid:
                 message = "vlan_parent requires a vlanid"
@@ -2037,6 +2062,16 @@ class Config(object):
         where_interface = f"groupid = '{groupid}' AND interface = '{interface_name}'"
         check_interface = Database().get_record(table='groupinterface', where=where_interface)
 
+        # an interface that is its own vlan_parent is the parent, and the parent takes the MTU
+        parent = vlan_parent if vlan_parent != interface_name else None
+        stored_parent = check_interface[0]['vlan_parent'] if check_interface else None
+        if stored_parent == interface_name:
+            stored_parent = None
+
+        vlan = self.vlan_as_bond_member('group', groupid, interface_name, bond_slaves, parent)
+        if vlan:
+            return False, f"vlan {vlan} can not be a bond member. Configure the vlan on top of the bond instead"
+
         if bond_slaves or bond_mode or vlan_parent or mtu:
             if check_interface:
                 if (bond_mode or bond_slaves) and check_interface[0]['vlan_parent']:
@@ -2054,13 +2089,15 @@ class Config(object):
                 elif bond_mode and (not bond_slaves) and not check_interface[0]['bond_slaves']:
                     message = "bonding requires a bond_mode and bond_slaves"
                     return False, message
-                elif check_interface[0]['vlan_parent'] and mtu:
-                    message = "MTU cannot be set on an interface with a vlan_parent"
+                elif stored_parent and mtu:
+                    message = "MTU cannot be set on an interface with a vlan_parent. "
+                    message += f"Set the MTU on parent interface {stored_parent}"
                     return False, message
-                elif vlan_parent and check_interface[0]['mtu']:
+                elif parent and check_interface[0]['mtu']:
                     my_interface['mtu'] = None # we clear the MTU as it's the parent who sets it
-            elif vlan_parent and mtu:
-                message = "MTU cannot be set on an interface with a vlan_parent"
+            elif parent and mtu:
+                message = "MTU cannot be set on an interface with a vlan_parent. "
+                message += f"Set the MTU on parent interface {parent}"
                 return False, message
             elif vlan_parent and not vlanid:
                 message = "vlan_parent requires a vlanid"

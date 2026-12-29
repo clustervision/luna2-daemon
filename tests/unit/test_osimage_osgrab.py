@@ -9,6 +9,8 @@ asked of the master, and another controller answers 503 rather than a 404 that r
 /tmp/ospush.out.
 """
 import importlib
+import os
+import subprocess
 
 import pytest
 
@@ -70,30 +72,32 @@ def test_the_master_answers_and_another_controller_says_where_to_ask(client, wor
 def run_plugin(monkeypatch, operation, filesystems, output=None):
     """Run the default grab or push plugin with its commands recorded rather than run."""
     module = importlib.import_module(f'plugins.osimage.operations.{operation}.default')
-    commands = []
+    commands, written = [], []
     monkeypatch.setattr(module.Helper, 'runcommand', lambda self, command, *args: commands.append(command) or (('', ''), 0))
+    monkeypatch.setattr(module.subprocess, 'run', lambda command, **kwargs: commands.append(command) or subprocess.CompletedProcess(command, 0, b'', b''))
+    monkeypatch.setattr(module, 'open', lambda path, *args, **kwargs: written.append(path) or open(os.devnull, 'w'), raising=False)
     monkeypatch.setattr(module, 'newest_kernel', lambda path: ('5.14', ['5.14']), raising=False)
     plugin = module.Plugin()
     if output:
         plugin.output = output
     status, message, *_ = (plugin.grab if operation == 'osgrab' else plugin.push)('rocky9', '/img', 'node001', filesystems, [])
-    return status, message, commands
+    return status, message, [command for command in commands if 'rsync' in command], written
 
 
 @pytest.mark.parametrize('operation', ['osgrab', 'ospush'])
 @pytest.mark.parametrize('filesystems', [[], ['/etc']])
 def test_the_plugin_writes_only_to_the_output_it_is_given(monkeypatch, operation, filesystems):
-    status, message, commands = run_plugin(monkeypatch, operation, filesystems, output='/out')
+    status, message, commands, written = run_plugin(monkeypatch, operation, filesystems, output='/out')
     assert status and message == 'Success. See /out for details'
-    assert commands and all(command.endswith("'/out'") for command in commands)
+    assert commands and written == ['/out'] * len(commands)
 
 
 @pytest.mark.parametrize('operation', ['osgrab', 'ospush'])
 @pytest.mark.parametrize('filesystems', [[], ['/etc']])
 def test_left_alone_the_plugin_writes_to_its_old_file(monkeypatch, operation, filesystems):
-    status, message, commands = run_plugin(monkeypatch, operation, filesystems)
+    status, message, commands, written = run_plugin(monkeypatch, operation, filesystems)
     assert status and message == f'Success. See /tmp/{operation}.out for details'
-    assert commands and all(command.rstrip("'").endswith(f'/tmp/{operation}.out') for command in commands)
+    assert commands and written == [f'/tmp/{operation}.out'] * len(commands)
 
 
 class OldSignature():

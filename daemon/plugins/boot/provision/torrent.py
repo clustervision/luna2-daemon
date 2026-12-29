@@ -31,6 +31,7 @@ __email__       = 'antoine.schonewille@clustervision.com'
 __status__      = 'Development'
 
 import os
+import subprocess
 from utils.log import Log
 from utils.helper import Helper
 
@@ -78,8 +79,12 @@ class Plugin():
         # torrent_file = files_path + '/' + image_file + ".torrent"
         torrent_file = image_file + ".torrent"
 
-        command = f"transmission-create -t {proto}://{host}:{port}/announce -o {torrent_file} {image_file}"
-        message, exit_code = Helper().runcommand(command, True, 600)
+        try:
+            done = subprocess.run(['transmission-create', '-t', f"{proto}://{host}:{port}/announce",
+                                   '-o', torrent_file, image_file], capture_output=True, timeout=600)
+            message, exit_code = (done.stdout, done.stderr), done.returncode
+        except (OSError, subprocess.TimeoutExpired) as error:
+            message, exit_code = error, 1
 
         if exit_code == 0:
             os.chmod(torrent_file, 0o644)
@@ -109,9 +114,11 @@ class Plugin():
         self.logger = Log.get_logger()
         if files_path and image_file:
             torrent_file = image_file + ".torrent"
-            command = f"cd {files_path} && rm -f {torrent_file}"
-            self.logger.info(f"what i will run: {command}")
-            message, exit_code = Helper().runcommand(command, True, 60)
+            self.logger.info(f"what i will run: rm -f {torrent_file} in {files_path}")
+            try:
+                subprocess.run(['rm', '-f', '--', torrent_file], cwd=files_path, capture_output=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                self.logger.error(f"{torrent_file} not removed: {error}")
             command = "systemctl restart aria2c.service"
             message, exit_code = Helper().runcommand(command, True, 60)
             if exit_code == 0:

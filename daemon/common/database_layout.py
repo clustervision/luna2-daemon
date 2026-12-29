@@ -336,7 +336,8 @@ DATABASE_LAYOUT_user = [
 {"column": "external_id",          "datatype": "VARCHAR", "length": "250"},
 {"column": "enabled",              "datatype": "INTEGER", "length": "10"},
 {"column": "admin",                "datatype": "INTEGER", "length": "10"},
-{"column": "delegate",             "datatype": "INTEGER", "length": "10"}]
+{"column": "delegate",             "datatype": "INTEGER", "length": "10"},
+{"column": "nodeaccount",          "datatype": "INTEGER", "length": "10"}]
 
 DATABASE_LAYOUT_usergroup = [
 {"column": "id",                   "datatype": "INTEGER", "key": "PRIMARY", "keyadd": "AUTOINCREMENT"},

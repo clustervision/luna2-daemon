@@ -44,6 +44,7 @@ from utils.database import Database
 from utils.helper import Helper
 from utils.service import Service
 from utils.config import Config
+from base.authentication import POST_BOOT_AUDIENCE
 from base.node import Node
 from base.profile import Profile
 from base.route import Route
@@ -1427,8 +1428,6 @@ class Boot():
             'loghost'               : self.controller_beaconip,
             'beacon'                : self.controller_beaconip,
             'protocol'              : CONSTANT['API']['PROTOCOL'],
-            'username'              : CONSTANT['API']['USERNAME'],
-            'password'              : CONSTANT['API']['PASSWORD'],
             'verify_certificate'    : CONSTANT['API']['VERIFY_CERTIFICATE'],
             'webserver_protocol'    : CONSTANT['API']['PROTOCOL'],
             'nodeid'                : None,
@@ -1973,6 +1972,9 @@ class Boot():
                 {'node': node, 'scope': 'provision', 'exp': expiry_time},
                 api_key, 'HS256'
             )
+            # post-boot runs at every boot of an installed disk, so this one does not expire;
+            # its audience confines it to reporting install.booted for this node
+            data['postboot_token'] = jwt.encode({'node': node, 'aud': POST_BOOT_AUDIENCE}, api_key, 'HS256')
         except Exception as exp:
             self.logger.info(f"Token creation error: {exp}")
         data['jwt_token'] = jwt_token

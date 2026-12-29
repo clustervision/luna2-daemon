@@ -382,3 +382,62 @@ def test_a_hardware_department_still_sets_bmc_and_redfish_setup_by_name(routes):
                 code, message = post('hans', entity, name, {'name': name, table + suffix: setup})
                 assert code == 204, (entity, table + suffix, setup, message)
                 assert row(entity, name)[f'{table}id'] == ids[f'{table}_{setup}'], (entity, table, setup)
+
+
+# TRIX-2607
+
+# What a node's provision token may not send on its own node, with a value the route takes from an admin.
+NODE_TOKEN_REFUSED = {'newnodename': 'node009', 'bmcsetup': 'public', 'redfishsetup': 'public', 'biosconfig': '',
+                      'setupbmc': '1', 'setupredfish': '1', 'unmanaged_bmc_users': 'disable', 'switch': '',
+                      'switchport': '4', 'tpm_uuid': 'abc', 'tpm_pubkey': 'abc', 'tpm_sha256': 'abc'}
+
+
+@pytest.mark.parametrize('key', sorted(NODE_TOKEN_REFUSED))
+def test_a_node_token_may_not_set_the_hardware_or_identity_of_its_node(routes, key):
+    _, post, row = routes
+    before = row('node', 'node001')
+    code, message = post('node', 'node', 'node001', {key: NODE_TOKEN_REFUSED[key]})
+    assert code == 403, f'{key}: {code} {message}'
+    assert f"setting {key} on node node001 is not permitted with a node's token" in message
+    assert row('node', 'node001') == before, f'{key} was written'
+    if key != 'newnodename':
+        # a rename runs the node hook, which moves files on the machine the suite runs on
+        assert post('zed', 'node', 'node001', {key: NODE_TOKEN_REFUSED[key]})[0] == 204, f'an admin still sets {key}'
+
+
+def test_the_refused_keys_are_the_agreed_ones():
+    """a key added to or taken off the list fails here until the case table above follows"""
+    from utils import access
+    assert getattr(access, 'PROVISION_REFUSED', None) == {'node': set(NODE_TOKEN_REFUSED)}
+
+
+def test_a_node_token_still_changes_the_definition_of_its_node(routes):
+    """guard: a pipeline changes a node before a reboot with the node's own token"""
+    from utils.database import Database
+    from utils.helper import Helper
+    ids, post, row = routes
+    Database().insert('network', Helper().make_rows({'name': 'cluster', 'network': '10.141.0.0', 'subnet': '16'}))
+    fields = {'name': 'node001', 'osimage': 'public', 'group': 'compute-amd', 'kerneloptions': 'quiet',
+              'scripts': 'default', 'install_mode': 'full', 'comment': 'x',
+              'interfaces': [{'interface': 'BOOTIF', 'network': 'cluster', 'ipaddress': '10.141.0.5', 'force': True}]}
+    code, message = post('node', 'node', 'node001', fields)
+    assert code == 204, message
+    after = row('node', 'node001')
+    assert (after['osimageid'], after['groupid']) == (ids['img_public'], ids['g_amd'])
+    assert (after['kerneloptions'], after['scripts'], after['install_mode']) == ('quiet', 'default', 'full')
+    interfaces = Database().get_record(table='nodeinterface', where=f"nodeid = '{after['id']}'")
+    assert [i['interface'] for i in interfaces] == ['BOOTIF']
+    address = Database().get_record(table='ipaddress', where=f"tableref = 'nodeinterface' AND tablerefid = '{interfaces[0]['id']}'")
+    assert address[0]['ipaddress'] == '10.141.0.5'
+
+
+def test_a_node_token_creates_no_node_and_renames_none(routes):
+    from utils.database import Database
+    _, post, row = routes
+    code, message = post('node', 'node', 'node009', {'group': 'compute-intel'})
+    assert code == 403, f'{code} {message}'
+    assert "creating node node009 is not permitted with a node's token" in message
+    assert not Database().get_record(table='node', where="name = 'node009'")
+    assert post('node', 'node', 'node001', {'name': 'node009'})[0] in (400, 403), 'another name in the body'
+    assert row('node', 'node001')['name'] == 'node001'
+    assert post('zed', 'node', 'node009', {'group': 'compute-intel'})[0] == 201, 'an admin still creates it'

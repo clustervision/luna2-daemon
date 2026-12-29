@@ -47,6 +47,10 @@ from common.constant import CONSTANT
 # it does. Kept here, where it is enforced, and read by whatever else must agree.
 TOKEN_GATED_EXTENSIONS = ('.gz', '.tar', '.bz', '.bz2', '.torrent')
 
+# The audience of the token post-boot keeps on a node's disk. A decode that names no
+# audience refuses a token that has one, so only the status route can take it.
+POST_BOOT_AUDIENCE = 'luna-post-boot'
+
 # How long after a password login its token may be renewed, when [API] RENEW says nothing.
 RENEW_DEFAULT = 7*24*60*60
 
@@ -317,7 +321,8 @@ class Authentication():
                     response = {'message' : 'invalid node'}
         else:
             forward_data={}
-            if 'username' in request_data:
+            node_account = [user for user in User().node_accounts() if user['username'] == request_data.get('username')]
+            if 'username' in request_data and not node_account:
                 if request_data['username'] != CONSTANT['API']['USERNAME']:
                     # a node signs in as the configuration-file account, never as a person:
                     # the authentication chain is not consulted here, whatever the body names
@@ -329,9 +334,22 @@ class Authentication():
                 forward_data['username']=request_data['username']
             if 'password' in request_data:
                 forward_data['password']=request_data['password']
-            fstatus,fresponse = self.get_token(forward_data)
+            if node_account:
+                # its own digest decides, here: neither the chain nor get_token ever sees this account
+                fstatus = (Helper().make_bool(node_account[0]['enabled']) is True
+                           and User().verify(str(request_data.get('password') or ''), node_account[0]['password']))
+                fresponse = f"The node account {node_account[0]['username']} is disabled or its password is incorrect"
+                if fstatus is False:
+                    self.logger.warning(f'TPM auth for {nodename} refused: {fresponse}')
+                    Audit().record(userid=node_account[0]['id'], username=node_account[0]['username'], source='local',
+                                   method='POST', path=f'/tpm/{nodename}', outcome='refused', code=401, detail=fresponse)
+            else:
+                fstatus,fresponse = self.get_token(forward_data)
             if fstatus is False:
                 return fstatus, fresponse
+            if not Database().get_record(table='node', where=f"name = '{nodename}'"):
+                self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
+                return False, {'message': 'invalid node'}
             # we do not enforce security. just return the token
             # we store the string though - only a real one, and only when it changed.
             # the write is local to the controller that answered, so one per boot

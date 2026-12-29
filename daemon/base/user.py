@@ -58,9 +58,10 @@ class User():
             'source': 'local',
             'enabled': True,
             'admin': False,
-            'delegate': False
+            'delegate': False,
+            'nodeaccount': False
         }
-        self.flags = ['enabled', 'admin', 'delegate']
+        self.flags = ['enabled', 'admin', 'delegate', 'nodeaccount']
         self.fields = ['newusername', 'password', 'source', 'external_id', 'createdby'] + self.flags
 
 
@@ -84,7 +85,8 @@ class User():
                          'password_set': bool(user['password']), 'lastlogin': user['lastlogin'],
                          'created': user['created'], 'createdby': self.username_by_id(user['createdby'])}
                 for flag in self.flags:
-                    entry[flag] = Helper().make_bool(user[flag])
+                    # a row from before a flag existed holds nothing for it, which is no
+                    entry[flag] = Helper().make_bool(user[flag]) is True
                 entry['usergroups'] = memberships.get(user['id'], {})
                 config[user['username']] = entry
             response = {'config': {'user': dict(sorted(config.items()))}}
@@ -137,6 +139,9 @@ class User():
         for flag in self.flags:
             if flag in data:
                 data[flag] = Helper().bool_to_string(data[flag])
+        refused = self._node_account_refused(name, dict(existing[0] if existing else {}, **data))
+        if refused:
+            return False, refused
         row = Helper().make_rows(data)
         if create:
             userid = Database().insert('user', row)
@@ -145,6 +150,30 @@ class User():
             return True, f'User {name} created.'
         Database().update('user', row, [{'column': 'id', 'value': existing[0]['id']}])
         return True, f'User {name} updated.'
+
+
+    def _node_account_refused(self, name, user):
+        """
+        Input - a user as it would be stored
+        Output - None, or why it cannot be the node account: that is a user of Luna's own,
+                 and neither a person's nor a program's flag goes with it.
+        """
+        if not Helper().make_bool(user.get('nodeaccount')):
+            return None
+        if user.get('source') != 'local':
+            return f'Invalid request: the node account {name} must have source local'
+        held = [flag for flag in ('admin', 'delegate') if Helper().make_bool(user.get(flag))]
+        if held:
+            return f"Invalid request: the node account {name} cannot also be {' and '.join(held)}"
+        return None
+
+
+    def node_accounts(self):
+        """
+        Output - the users nodes sign in with on /tpm, disabled ones included.
+        """
+        return [user for user in Database().get_record(table='user', where="source = 'local'") or []
+                if Helper().make_bool(user.get('nodeaccount'))]
 
 
     def delete_user(self, name=None):
@@ -200,6 +229,8 @@ class User():
                 user = Database().get_record(table='user', where=f"id = '{userid}'")[0]
         if not Helper().make_bool(user['enabled']):
             return None, f'User {name} is disabled'
+        if Helper().make_bool(user.get('nodeaccount')):
+            return None, f"User {name} is the node account and only obtains a node's token"
         if source != 'local':
             self.write_memberships(user['id'], source, identity.get('groups') or [])
         stamp = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')

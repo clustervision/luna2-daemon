@@ -35,6 +35,7 @@ import os
 import sys
 import json
 import signal
+import shlex
 import shutil
 import subprocess
 import threading
@@ -847,7 +848,7 @@ class OsImage(object):
                                 self.pending_cleanup(dstimage[0]['path'],request_id)
                                 exit_code=0
                                 if not os.path.exists(dstimage[0]['path']):
-                                    command=f"mkdir -p \"{dstimage[0]['path']}\""
+                                    command=f"mkdir -p {shlex.quote(dstimage[0]['path'])}"
                                     mesg,exit_code = Helper().runcommand(command,True,10)
                                 if exit_code == 0:
                                     self.logger.info(f"Copy image from \"{srcimage[0]['path']}\" to \"{dstimage[0]['path']}\"")

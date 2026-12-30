@@ -194,6 +194,20 @@ class Cluster():
             message = f"Mount {path} removed from the cluster."
         return status, message
 
+    def security_warning(self):
+        """The nodes that are refused, or still sign in on their TPM string, once security is on."""
+        nodes = Database().get_record(['tpm_pubkey', 'tpm_sha256'], 'node') or []
+        strings = len([node for node in nodes if not node['tpm_pubkey'] and node['tpm_sha256']])
+        neither = len([node for node in nodes if not node['tpm_pubkey'] and not node['tpm_sha256']])
+        warning = ''
+        if neither:
+            warning += (f'; warning: {neither} of {len(nodes)} nodes have no TPM key stored and will be refused'
+                        ' unless they prove one when they sign in')
+        if strings:
+            warning += f'; warning: {strings} of {len(nodes)} nodes sign in on their stored TPM string only'
+        return warning
+
+
     def update_cluster(self, request_data=None):
         """
         This method will update the cluster information.
@@ -401,6 +415,8 @@ class Cluster():
                         response = 'Cluster updated'
                         if 'install_mode' in data:
                             response += cluster_warning(cluster[0]['install_mode'], data['install_mode'])
+                        if data.get('security') == '1' and not cluster[0]['security']:
+                            response += self.security_warning()
                     elif len(controller_ips) > 0:
                         response = 'Controllers updated'
                     else:

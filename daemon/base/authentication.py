@@ -30,29 +30,57 @@ __email__       = 'sumit.sharma@clustervision.com'
 __status__      = 'Development'
 
 import logging
+import os
 from time import time
 from datetime import datetime, timedelta
-from re import search
+from re import search, split, sub
+from base64 import b64decode
+from urllib.parse import unquote_to_bytes
+from secrets import token_hex
 from jwt import encode, decode, exceptions
+from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, SECP256R1, EllipticCurvePublicKey
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.serialization import load_der_public_key
 from utils.log import Log
 from utils.database import Database
 from base.user import User
 from utils.helper import Helper
 from utils.audit import Audit
 from common.constant import CONSTANT
+from common.validate_input import control_char_re
 
 # Files with these extensions are handed out by the file server only with a token;
-# anything else is served to whoever can reach the port. OS images wear these and
-# are fetched by an installer that has a token, which is why the line sits where
-# it does. Kept here, where it is enforced, and read by whatever else must agree.
+# anything else is served to whoever can reach the port, unless it is an OS image:
+# the database says what is one, not the name. Kept here, where it is enforced,
+# and read by whatever else must agree.
 TOKEN_GATED_EXTENSIONS = ('.gz', '.tar', '.bz', '.bz2', '.torrent')
 
 # The audience of the token post-boot keeps on a node's disk. A decode that names no
 # audience refuses a token that has one, so only the status route can take it.
 POST_BOOT_AUDIENCE = 'luna-post-boot'
 
+# The audience of the challenge a node signs with its TPM key: as above, no decode that
+# takes a token takes a challenge. A node has TPM_CHALLENGE_SECONDS to answer one.
+TPM_CHALLENGE_AUDIENCE = 'tpm-challenge'
+TPM_CHALLENGE_SECONDS = 120
+
 # How long after a password login its token may be renewed, when [API] RENEW says nothing.
 RENEW_DEFAULT = 7*24*60*60
+
+
+def served_file(uri=None):
+    """
+    The file below /files the web server serves for a raw request target, read as nginx
+    reads it: no query string or fragment, decoded once, slashes merged, dots resolved.
+    Output - the name below /files, or None when the target is no file there.
+    """
+    path = split(r'[?#]', str(uri), maxsplit=1)[0]
+    if not path.startswith('/') or search(r'%(?![0-9A-Fa-f]{2})|%00', path):
+        return None
+    # the header arrives as latin-1: raw bytes and their percent-encoding are one name
+    path = unquote_to_bytes(path.encode('latin-1', 'replace')).decode('utf-8', 'replace')
+    path = os.path.normpath('/' + path.lstrip('/'))
+    return path[len('/files/'):] if path.startswith('/files/') else None
 
 
 class Authentication():
@@ -300,130 +328,224 @@ class Authentication():
         expiry_time = datetime.utcnow() + api_expiry
         api_key = CONSTANT['API']['SECRET_KEY']
 
-        status=False
-        response = 'no result'
-        create_token = False
-
         cluster = Database().get_record(table='cluster')
-        if cluster and 'security' in cluster[0] and cluster[0]['security']:
+        security = bool(cluster and 'security' in cluster[0] and cluster[0]['security'])
+        node = Database().get_record(table='node', where=f"name = '{nodename}'")
+        # with security on a stored key decides alone; without one a stored TPM string does, as
+        # before; a node with neither passes the account check and has to prove a key
+        key = security and node and node[0]['tpm_pubkey']
+        string = security and node and not key and node[0]['tpm_sha256']
+        if security:
             self.logger.info(f"cluster security = {cluster[0]['security']}")
-            if 'tpm_sha256' in request_data:
-                node = Database().get_record(table='node', where=f"name = '{nodename}'")
-                if node:
-                    if 'tpm_sha256' in node[0]:
-                        # null matches a node that has no value stored: nothing proves nothing
-                        if request_data['tpm_sha256'] is not None and request_data['tpm_sha256'] == node[0]['tpm_sha256']:
-                            create_token=True
-                        else:
-                            response = {'message' : 'invalid TPM information'}
-                    else:
-                        response = {'message' : 'node does not have TPM information'}
-                else:
-                    response = {'message' : 'invalid node'}
-        else:
-            forward_data={}
-            node_account = [user for user in User().node_accounts() if user['username'] == request_data.get('username')]
-            if 'username' in request_data and not node_account:
-                if request_data['username'] != CONSTANT['API']['USERNAME']:
-                    # a node signs in as the configuration-file account, never as a person:
-                    # the authentication chain is not consulted here, whatever the body names
-                    message = f"Username {request_data['username']} is not the configuration-file account"
-                    self.logger.warning(f'TPM auth for {nodename} refused: {message}')
-                    Audit().record(username=request_data['username'], method='POST', path=f'/tpm/{nodename}',
-                                   outcome='refused', code=401, detail=message)
-                    return False, message
-                forward_data['username']=request_data['username']
-            if 'password' in request_data:
-                forward_data['password']=request_data['password']
-            if node_account:
-                # its own digest decides, here: neither the chain nor get_token ever sees this account
-                fstatus = (Helper().make_bool(node_account[0]['enabled']) is True
-                           and User().verify(str(request_data.get('password') or ''), node_account[0]['password']))
-                fresponse = f"The node account {node_account[0]['username']} is disabled or its password is incorrect"
-                if fstatus is False:
-                    self.logger.warning(f'TPM auth for {nodename} refused: {fresponse}')
-                    Audit().record(userid=node_account[0]['id'], username=node_account[0]['username'], source='local',
-                                   method='POST', path=f'/tpm/{nodename}', outcome='refused', code=401, detail=fresponse)
-            else:
-                fstatus,fresponse = self.get_token(forward_data)
+        if string:
+            if 'tpm_sha256' not in request_data:
+                return False, 'no result'
+            if request_data['tpm_sha256'] != string:
+                return False, {'message' : 'invalid TPM information'}
+        elif not key:
+            fstatus, fresponse = self.node_login(request_data, nodename)
             if fstatus is False:
                 return fstatus, fresponse
-            if not Database().get_record(table='node', where=f"name = '{nodename}'"):
-                self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
-                return False, {'message': 'invalid node'}
-            # we do not enforce security. just return the token
-            # we store the string though - only a real one, and only when it changed.
-            # the write is local to the controller that answered, so one per boot
-            # keeps the node table differing between the controllers
-            tpm_sha256 = request_data.get('tpm_sha256')
-            if nodename and tpm_sha256:
-                node = Database().get_record(table='node', where=f"name = '{nodename}'")
-                if node and node[0]['tpm_sha256'] != tpm_sha256:
-                    where = [{"column": "name", "value": nodename}]
-                    row = [{"column": "tpm_sha256", "value": tpm_sha256}]
-                    Database().update('node', row, where)
-            create_token=True
+        if not node:
+            self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
+            return False, {'message': 'invalid node'}
+        required = security and not string
+        try:
+            challenge, outcome, detail = self.tpm_proof(request_data, node[0], required)
+        except Exception as exp:
+            if security:
+                self.logger.error(f'TPM key check for {nodename} failed, no token is issued with security on: {exp!r}')
+                return False, f'The TPM key check for {nodename} failed: see the log of the controller'
+            # with security off the check reports and never refuses: a fault in it costs no token
+            self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
+            challenge, outcome, detail = None, None, None
+        if challenge:
+            return True, challenge
+        if required and outcome not in (None, 'registered'):
+            if key:
+                fix = f"luna node change {nodename} --tpm_pubkey '' clears the stored key"
+            elif outcome == 'not registered':
+                fix = "luna node change <node> --tpm_pubkey '' clears the key of the node that holds it"
+            else:
+                fix = 'the node needs a TPM 2.0 and an image that offers and proves its key'
+            message = (f"Security is on and {nodename} has not proven its TPM key "
+                       f"({outcome}{': ' + detail if detail else ''}); {fix}")
+            self.logger.warning(f'TPM auth for {nodename} refused: {message}')
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
+                           outcome='refused', code=401, detail=message)
+            return False, message
+        if string and outcome != 'registered':
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
+                           outcome='TPM string only', code=200, detail='no TPM key is stored for the node')
+        # with security off we store the string - only a real one, and only when it changed.
+        # the write is local to the controller that answered, so one per boot
+        # keeps the node table differing between the controllers
+        tpm_sha256 = request_data.get('tpm_sha256')
+        if not security and tpm_sha256 and node[0]['tpm_sha256'] != tpm_sha256:
+            where = [{"column": "name", "value": nodename}]
+            row = [{"column": "tpm_sha256", "value": tpm_sha256}]
+            Database().update('node', row, where)
 
-        if create_token:
-            # A node authenticates here for provisioning only, so issue a token scoped to
-            # this node - the same shape the boot script embeds - rather than the admin
-            # token. provision_token_required then confines it to this node's own endpoints.
-            jwt_token = encode({'node': nodename, 'scope': 'provision', 'exp': expiry_time}, api_key, 'HS256')
-            self.logger.debug(f'Node token generated successfully, Token {jwt_token}')
-            status=True
-            response = {"token" : jwt_token}
-
+        # A node authenticates here for provisioning only, so issue a token scoped to
+        # this node - the same shape the boot script embeds - rather than the admin
+        # token. provision_token_required then confines it to this node's own endpoints.
+        jwt_token = encode({'node': nodename, 'scope': 'provision', 'exp': expiry_time}, api_key, 'HS256')
+        self.logger.debug(f'Node token generated successfully, Token {jwt_token}')
+        response = {"token" : jwt_token}
         self.logger.debug(f"my response: {response}")
-        return status, response
+        return True, response
+
+
+    def node_login(self, request_data=None, nodename=None):
+        """
+        The account a node signs in with on /tpm: a node account, or the configuration-file one.
+        Output - False and the refusal, or the answer of get_token.
+        """
+        forward_data={}
+        node_account = [user for user in User().node_accounts() if user['username'] == request_data.get('username')]
+        if 'username' in request_data and not node_account:
+            if request_data['username'] != CONSTANT['API']['USERNAME']:
+                # a node signs in as the configuration-file account, never as a person:
+                # the authentication chain is not consulted here, whatever the body names
+                message = f"Username {request_data['username']} is not the configuration-file account"
+                self.logger.warning(f'TPM auth for {nodename} refused: {message}')
+                Audit().record(username=request_data['username'], method='POST', path=f'/tpm/{nodename}',
+                               outcome='refused', code=401, detail=message)
+                return False, message
+            forward_data['username']=request_data['username']
+        if 'password' in request_data:
+            forward_data['password']=request_data['password']
+        if node_account:
+            # its own digest decides, here: neither the chain nor get_token ever sees this account
+            fstatus = (Helper().make_bool(node_account[0]['enabled']) is True
+                       and User().verify(str(request_data.get('password') or ''), node_account[0]['password']))
+            fresponse = f"The node account {node_account[0]['username']} is disabled or its password is incorrect"
+            if fstatus is False:
+                self.logger.warning(f'TPM auth for {nodename} refused: {fresponse}')
+                Audit().record(userid=node_account[0]['id'], username=node_account[0]['username'], source='local',
+                               method='POST', path=f'/tpm/{nodename}', outcome='refused', code=401, detail=fresponse)
+        else:
+            fstatus,fresponse = self.get_token(forward_data)
+        return fstatus, fresponse
+
+
+    def tpm_proof(self, request_data=None, node=None, required=False):
+        """
+        The TPM key of a node: challenged when offered, checked against the stored one, and
+        stored at the first proof. It reports in the audit trail and refuses nobody: with
+        required, what did not hold is left to the caller to refuse and report.
+        Output - the challenge to answer with in place of the token or None, the outcome, its detail.
+        """
+        name, stored, offered = node['name'], node['tpm_pubkey'], request_data.get('tpm_pubkey')
+        api_key = CONSTANT['API']['SECRET_KEY']
+        outcome, detail = None, None
+        if not offered:
+            outcome = 'no proof' if stored or required else None
+        elif 'tpm_signature' not in request_data:
+            claims = {'aud': TPM_CHALLENGE_AUDIENCE, 'node': name, 'jti': token_hex(8),
+                      'exp': datetime.utcnow() + timedelta(seconds=TPM_CHALLENGE_SECONDS)}
+            return {'challenge': encode(claims, api_key, 'HS256')}, None, None
+        else:
+            try:
+                challenge = str(request_data.get('tpm_challenge'))
+                if decode(challenge, api_key, algorithms=['HS256'], audience=TPM_CHALLENGE_AUDIENCE).get('node') != name:
+                    raise ValueError('the challenge is for another node')
+                key = load_der_public_key(b64decode(offered, validate=True))
+                if not isinstance(key, EllipticCurvePublicKey) or not isinstance(key.curve, SECP256R1):
+                    raise ValueError('not a P-256 key')
+                key.verify(b64decode(request_data['tpm_signature'], validate=True), challenge.encode(), ECDSA(SHA256()))
+            except Exception as exp:
+                outcome, detail = 'proof failed', f'{type(exp).__name__}: {exp}'
+            else:
+                # strict base64 by now, so safe in a query; a key held by another node is a copy
+                holder = [] if stored else Database().get_record(table='node', where=f"tpm_pubkey = '{offered}'")
+                if stored:
+                    outcome = None if stored == offered else 'other key'
+                elif holder:
+                    outcome, detail = 'not registered', f"the key is held by {holder[0]['name']}"
+                else:
+                    # local to the controller that answered, as tpm_sha256 is
+                    Database().update('node', [{"column": "tpm_pubkey", "value": offered}],
+                                      [{"column": "name", "value": name}])
+                    outcome = 'registered'
+        if outcome and (outcome == 'registered' or not required):
+            self.logger.info(f'TPM key of {name}: {outcome} {detail or ""}')
+            Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{name}',
+                           outcome=outcome, code=200, detail=detail)
+        return None, outcome, detail
 
 
     def validate_token(self, request_data=None, request_headers=None):
         """
-        This method will provide a PyJWT encoded token for a node.
+        This method will tell the web server whether it may hand out the file it was asked for.
+        Output - True and "Go", or False and the reason. - Antoine dec 2026
+        """
+        uri = request_headers.get('X-Original-URI')
+        self.logger.debug(f"Auth request made for {uri}")
+        if not uri:
+            return False, "Missing request uri"
+        filename = served_file(uri)
+        if filename is None:
+            self.logger.error(f'No file below /files in request {uri}.')
+            return False, "Invalid request uri"
+        return self.file_access(filename, request_headers)
+
+
+    def file_access(self, filename=None, request_headers=None):
+        """
+        Whether a file below the files directory is handed out: the one decision for the
+        web server and for the daemon's own route. An OS image goes to a node and to the
+        configuration-file account only, whatever its name looks like.
+        Output - True and "Go", or False and the reason.
         """
         # since some files are requested during early boot stage where no token is available
         # (think: PXE+kernel+ramdisk)
-        # we do enforce authentication for specific files. .bz2 + .torrent
-        # are most likely the images.
-        auth_ext = TOKEN_GATED_EXTENSIONS
+        # we do enforce authentication for specific extensions only, and for every OS image.
+        name = os.path.normpath('/' + filename.lstrip('/'))
+        # a line break in a name would start a line of its own in a log
+        shown = control_char_re.sub(lambda char: repr(char.group())[1:-1], name[1:])
+        result = search(r"^.+(\..[^.]+)", name)
+        ext = result.group(1) if result else None
+        http_token = request_headers.get('x-access-tokens')
+        claims, reason = None, "A valid token is missing"
+        if http_token:
+            try:
+                claims = decode(http_token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256'])
+            except exceptions.InvalidTokenError as exp:
+                self.logger.error(f'Token is invalid for request {shown}. {exp}')
+                reason = "Token is invalid"
+        # nodes fetch their image by the thousand: these two tokens cost no lookup
+        if claims and (claims.get('scope') == 'provision' or claims.get('id') == 0):
+            return True, "Go"
+        if claims is None and ext in TOKEN_GATED_EXTENSIONS:
+            self.logger.error(f'{reason} for request {shown}.')
+            return False, reason
+        image = self.osimage_file(name)
+        if image is None:
+            return False, "The OS images could not be read"
+        if image and claims:
+            reason = f"{shown} is an OS image: only a node and the configuration-file account download it"
+            Audit().record(userid=claims.get('id'), method='GET', path=f'/files/{shown}',
+                           outcome='refused', code=401, detail=reason)
+        if image:
+            self.logger.error(f'{reason} for request {shown}.')
+            return False, reason
+        return True, "Go"
 
-        status=False
-        http_token, uri, ext = None, None, None
-        needs_auth = False
-        if 'X-Original-URI' in request_headers:
-            uri = request_headers['X-Original-URI']
-        self.logger.debug(f"Auth request made for {uri}")
-        if uri:
-            result = search(r"^.+(\..[^.]+)(\?|\&|;|#)?", uri)
-            if result:
-                ext = result.group(1)
-                if ext in auth_ext:
-                    self.logger.debug(f"We enforce authentication for file extension = [{ext}]")
-                    needs_auth=True
-        else:
-            status=False
-            return status, "Missing request uri"
 
-        if not needs_auth:
-            status=True
-            return status, "Go"
-
-        if 'x-access-tokens' in request_headers:
-            http_token = request_headers['x-access-tokens']
-        if not http_token:
-            self.logger.error(f'A valid token is missing for request {uri}.')
-            status=False
-            return status, "A valid token is missing"
-        try:
-            decode(http_token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256']) # Decode
-        except exceptions.DecodeError:
-            self.logger.error(f'Token is invalid for request {uri}.')
-            status=False
-            return status, "Token is invalid"
-        except exceptions.ExpiredSignatureError:
-            self.logger.error(f'Expired Signature Error for request {uri}.')
-            status=False
-            return status, "Token is invalid"
-        self.logger.info(f"Valid authentication for extension [{ext}] - Go!")
-        status=True
-        return status, "Go"
+    def osimage_file(self, name=None):
+        """
+        Whether a resolved name is the file of an OS image: one an image or a tag names, or one
+        still waiting for its clean-up, and the torrent or the half-synced copy of such a file.
+        Output - True or False, or None when the database did not answer: unknown is not open.
+        """
+        # one query, and the name stays out of it: it comes from the request
+        rows = Database().get_record_query(
+            "SELECT imagefile FROM osimage UNION SELECT imagefile FROM osimagetag "
+            "UNION SELECT param FROM queue WHERE task = 'cleanup_old_provisioning'")
+        if rows is None:
+            return None
+        images = {row['imagefile'] for row in rows}
+        # as utils/request.py names the copy it is still downloading from the other controller
+        name = sub(r'\.part-\d+-[0-9a-f]{8}$', '', name[1:])
+        return bool(name) and (name in images or name.removesuffix('.torrent') in images)

@@ -31,9 +31,8 @@ __email__       = "sumit.sharma@clustervision.com"
 __status__      = "Development"
 
 
-import re
-import jwt
 from flask import send_file
+from base.authentication import Authentication
 from common.constant import CONSTANT
 from utils.log import Log
 from utils.files import Files
@@ -73,43 +72,11 @@ class File():
         """
         This method will provide the requested file.
         """
-        # since some files are requested during early boot stage where no token
-        # is available (think: PXE+kernel+ramdisk)
-        # we do enforce authentication for specific files. .bz2 + .torrent are
-        # most likely the images.
         # request_ip serves no other purpose other than just update the status table....
-        auth_ext = [".gz", ".tar", ".bz", ".bz2", ".torrent"]
         response = "Internal error"
-        status=False
-        token, ext  =None, None
-        needs_auth = False
-        if filename:
-            result = re.search(r"^.+(\..[^.]+)(\?|\&|;|#)?", filename)
-            if result:                      # a name with no extension has no match
-                ext = result.group(1)
-            self.logger.debug(f"filename [{filename}], ext = [{ext}]")
-            if ext in auth_ext:
-                self.logger.debug(f"We enforce authentication for file extension = [{ext}]")
-                needs_auth=True
-
-        if needs_auth:
-            if 'x-access-tokens' in request_headers:
-                token = request_headers['x-access-tokens']
-            if not token:
-                self.logger.error(f'A valid token is missing for request {filename}.')
-                status=False
-                return status, 'Authentication error: A valid token is missing'
-            try:
-                jwt.decode(token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256']) ## Decode
-            except jwt.exceptions.DecodeError:
-                self.logger.error('Token is invalid for request {filename}.')
-                status=False
-                return status, 'Authentication error: Token is invalid'
-            except Exception as exp:
-                self.logger.error(f'Token is invalid for request {filename}. {exp}')
-                status=False
-                return status, 'Authentication error: Token is invalid'
-            self.logger.info(f"Valid authentication for extension [{ext}] - Go!")
+        status, reason = Authentication().file_access(filename, request_headers)
+        if status is False:
+            return status, f'Authentication error: {reason}'
 
         self.logger.debug(f'Request for file: {filename} from IP Address: {request_ip}')
         filepath = Files().check_file(filename)

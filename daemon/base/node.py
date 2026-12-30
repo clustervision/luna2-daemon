@@ -1101,6 +1101,8 @@ class Node():
 
             del node[0]['id']
             del node[0]['status']
+            # the key is that of the source's own TPM: the clone registers its own
+            del node[0]['tpm_pubkey']
             for item in node[0]:
                 if not item in data:  # we copy from another node unless we supply
                     data[item] = node[0][item]

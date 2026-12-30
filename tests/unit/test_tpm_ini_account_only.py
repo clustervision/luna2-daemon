@@ -11,6 +11,7 @@ through get_token's own password check.
 """
 
 import json
+import logging
 
 import pytest
 from jwt import decode
@@ -67,6 +68,18 @@ def test_the_configuration_file_account_still_needs_its_password(db, node_and_cl
     assert status is False
     assert 'Incorrect password' in response['message']
     assert chain_calls == []
+
+
+def test_a_wrong_password_is_repeated_nowhere(auth, caplog):
+    """The refusal reaches the caller and the log, at any level, without what was typed."""
+    typed = 'made-up-Zq7!notreal'
+    with caplog.at_level(logging.DEBUG, logger=auth.logger.name):
+        status, response = auth.get_token({'username': 'luna', 'password': typed})
+    assert status is False
+    assert 'Incorrect password' in response['message']
+    assert 'Incorrect password' in caplog.text, "the capture has to hold the refusal it is searched for"
+    assert typed not in response['message']
+    assert typed not in caplog.text
 
 
 def test_the_configuration_file_account_gets_a_provision_token(db, node_and_cluster, chain_calls, auth):

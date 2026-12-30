@@ -29,7 +29,6 @@ __maintainer__  = 'Sumit Sharma'
 __email__       = 'sumit.sharma@clustervision.com'
 __status__      = 'Development'
 
-import logging
 import os
 from time import time
 from datetime import datetime, timedelta
@@ -147,8 +146,7 @@ class Authentication():
                                            detail=f'on behalf of {on_behalf_of}: {message}')
                         else:
                             if CONSTANT['API']['PASSWORD'] != password:
-                                shown = password if self.logger.isEnabledFor(logging.DEBUG) else '******'
-                                message = f'Incorrect password {shown}, check luna.ini'
+                                message = f'Incorrect password for user {username}, check luna.ini'
                                 self.logger.warning(message)
                             else:
                                 # Creating Token via JWT with default id =1, expiry time

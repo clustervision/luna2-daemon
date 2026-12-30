@@ -201,6 +201,10 @@ class Monitor():
                            # that finished reports install.booted and is otherwise
                            # indistinguishable from a node that booted a month ago.
                            {"column": "updated", "value": "NOW"}]
+                    if state == 'install.refused' and not node_status:
+                        # the installer reports a refusal again when it parks, without the reason: keep it
+                        kept = Database().get_record(table='monitor', where=f"tableref='node' AND tablerefid='{node_db[0]['id']}' AND state='install.refused'")
+                        node_status = kept and kept[0]['status']
                     if node_status:
                         row.append({"column": "status", "value": node_status})
                     result = Database().insert('monitor',row,replace=True)

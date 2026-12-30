@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt import decode, encode
 
 from cases.route_requirements_cases import app as routes_app
+from test_lpart_exit_states import CODE, REFUSED, REFUSED_WITH_CODE
 from test_tpm_node_account import ADMIN_PASSWORD, NODE_PASSWORD, DAEMON, admin_token, audit, bare, cluster  # noqa: F401 - fixtures
 
 pytest.importorskip('base.authentication')
@@ -752,6 +753,7 @@ def test_another_reason_is_written_once(at_sign_in, status_writes):
 
 
 @pytest.mark.parametrize('before', [{'state': 'install.booted'}, {'state': 'install.refused'}, {},
+                                    {'state': 'install.refused', 'status': CODE},
                                     {'state': 'Node configuration for switch is invalid', 'status': '501'}])
 @pytest.mark.parametrize('case', REFUSALS)
 def test_only_a_node_at_sign_in_is_touched(two_nodes, status_writes, monkeypatch, before, case):
@@ -765,8 +767,30 @@ def test_only_a_node_at_sign_in_is_touched(two_nodes, status_writes, monkeypatch
     assert 'TPM' not in str(texts) and 'account' not in str(texts), texts
 
 
+def test_the_code_lpart_refused_with_shows_and_outlives_the_second_report(cluster):
+    """The installer reports the refusal twice: the template with lpart's code, the boot module without."""
+    client, headers = routes_app().test_client(), {'x-access-tokens': admin_token()}
+    for body in (REFUSED_WITH_CODE, REFUSED):
+        assert client.post('/monitor/node/node001', data=body, headers=headers).status_code == 204
+        for path in ('/monitor/node/node001', '/monitor/node'):
+            assert CODE not in client.get(path).data.decode(), 'the readers of the state see no reason'
+        assert shown() == [f'Luna installer: refused: {CODE}', 'Luna installer: refused'], body
+    report(state='install.discovered')
+    report(state='install.refused')
+    assert monitored() == [('install.refused', None)], 'the reason of an earlier boot is not kept'
+
+
+def test_an_outcome_without_a_text_still_answers_401(at_sign_in, monkeypatch):
+    """guard: showing the status never changes the answer to the node"""
+    from base.authentication import Authentication
+    monkeypatch.setattr(Authentication, 'tpm_proof', lambda *args: (None, 'new outcome', None))
+    code, answer = post('/tpm/node001', **NODE_ACCOUNT)
+    assert code == 401 and 'token' not in answer, answer
+    assert monitored() == [('install.refused', 'new outcome')]
+
+
 def test_only_a_refusal_shows_its_status_column(cluster):
-    """guard: lpart refuses without a reason, and the column of any other state is not shown"""
+    """guard: lpart of an older image refuses without a reason, and the column of any other state is not shown"""
     from utils.monitor import Monitor
     report(state='install.refused')
     assert shown() == ['Luna installer: refused'] * 2

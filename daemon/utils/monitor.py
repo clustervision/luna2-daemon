@@ -82,7 +82,7 @@ class Monitor(object):
             state = f'Luna installer: {state}'
             return state,200
         elif state in self.node_state[500]:
-            # only a refused sign-in keeps a reason, in the status column of its row
+            # only a refusal keeps a reason, in the status column of its row
             reason = f': {reason}' if state == 'install.refused' and reason else ''
             state = state.replace("install.", '')
             state = f'Luna installer: {state}{reason}'

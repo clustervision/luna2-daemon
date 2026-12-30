@@ -65,6 +65,18 @@ POST_BOOT_AUDIENCE = 'luna-post-boot'
 TPM_CHALLENGE_AUDIENCE = 'tpm-challenge'
 TPM_CHALLENGE_SECONDS = 120
 
+# Why a sign-in is refused, as luna node show gives it: by what was not accepted, or by
+# the outcome of the TPM key proof.
+SIGN_IN_REFUSED = {
+    'value': 'TPM value missing or different',
+    'account': 'account or password not accepted',
+    'check': 'TPM key check failed, see the controller log',
+    'no proof': 'TPM key not proven (no proof)',
+    'proof failed': 'TPM key not proven (proof failed)',
+    'other key': 'TPM key not proven (other key)',
+    'not registered': 'TPM key not proven (not registered)',
+}
+
 # How long after a password login its token may be renewed, when [API] RENEW says nothing.
 RENEW_DEFAULT = 7*24*60*60
 
@@ -340,16 +352,16 @@ class Authentication():
             self.logger.info(f"cluster security = {cluster[0]['security']}")
         if string:
             if 'tpm_sha256' not in request_data:
-                self.node_refused(node, 'TPM value missing or different')
+                self.node_refused(node, 'value')
                 return False, 'no result'
             if request_data['tpm_sha256'] != string:
-                self.node_refused(node, 'TPM value missing or different')
+                self.node_refused(node, 'value')
                 return False, {'message' : 'invalid TPM information'}
         elif not key:
             fstatus, fresponse = self.node_login(request_data, nodename)
             if fstatus is False:
                 if security:
-                    self.node_refused(node, 'account or password not accepted')
+                    self.node_refused(node, 'account')
                 return fstatus, fresponse
         if not node:
             self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
@@ -360,7 +372,7 @@ class Authentication():
         except Exception as exp:
             if security:
                 self.logger.error(f'TPM key check for {nodename} failed, no token is issued with security on: {exp!r}')
-                self.node_refused(node, 'TPM key check failed, see the controller log')
+                self.node_refused(node, 'check')
                 return False, f'The TPM key check for {nodename} failed: see the log of the controller'
             # with security off the check reports and never refuses: a fault in it costs no token
             self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
@@ -379,7 +391,7 @@ class Authentication():
             self.logger.warning(f'TPM auth for {nodename} refused: {message}')
             Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
                            outcome='refused', code=401, detail=message)
-            self.node_refused(node, f'TPM key not proven ({outcome})')
+            self.node_refused(node, outcome)
             return False, message
         if string and outcome != 'registered':
             Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
@@ -409,12 +421,13 @@ class Authentication():
         """
         if not node:
             return
-        name = node[0]['name']
+        name, reason = node[0]['name'], SIGN_IN_REFUSED.get(reason, reason)
         monitoring = Database().get_record(table='monitor', where=f"tableref='node' AND tablerefid='{node[0]['id']}'")
         state, shown = (monitoring[0]['state'], monitoring[0]['status']) if monitoring else (None, None)
-        # anybody can be refused in the name of a node, so only a node at sign-in is
-        # touched; and it retries, so the same reason again writes nothing
-        if state == 'install.discovered' or (state == 'install.refused' and shown and shown != reason):
+        # anybody can be refused in the name of a node, so only a node at sign-in is touched,
+        # never a reason the node reported; and it retries, so the same reason again writes nothing
+        if state == 'install.discovered' or (state == 'install.refused' and shown != reason
+                                             and shown in SIGN_IN_REFUSED.values()):
             Monitor().update_nodestatus(name, {'monitor': {'status': {name: {'state': 'install.refused', 'status': reason}}}})
 
 

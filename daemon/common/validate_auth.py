@@ -38,6 +38,7 @@ from flask import request, json, g
 import jwt
 from utils.log import Log
 from common.constant import CONSTANT
+from base.authentication import POST_BOOT_AUDIENCE
 from common.route_grammar import requirement, GrammarError
 from common.validate_input import REG_EXP
 from utils.access import Access
@@ -228,7 +229,20 @@ def _requirement(kwargs, requires=None):
         return None
 
 
-def provision_token_required(function=None, *, node_in_payload=None, only=None, requires=None):
+def _post_boot_report(token, node):
+    """
+    Whether this is the post-boot token of this node, reporting install.booted and nothing
+    else. Any other token, a provision token included, is no and goes the usual way.
+    """
+    try:
+        claims = jwt.decode(token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256'], audience=POST_BOOT_AUDIENCE)
+        return bool(node) and claims.get('node') == node and (
+            request.get_json(silent=True) == {'monitor': {'status': {node: {'state': 'install.booted'}}}})
+    except Exception:
+        return False
+
+
+def provision_token_required(function=None, *, node_in_payload=None, only=None, requires=None, post_boot=False):
     """
     Input - Token; optionally node_in_payload, only, and requires as for
             token_required.
@@ -238,7 +252,9 @@ def provision_token_required(function=None, *, node_in_payload=None, only=None, 
     payload field named by node_in_payload where the path names something
     else (an importer, say). `only` restricts a provision token to the named
     values of the route's name segment. Its body may not set the access
-    columns.
+    columns, create a node, or name what Access().provision_body refuses.
+    With post_boot the route also takes the token post-boot keeps, for its
+    own node and the one state it reports.
     Output - Success or Failure.
     """
     def wrap(function):
@@ -251,6 +267,8 @@ def provision_token_required(function=None, *, node_in_payload=None, only=None, 
                 LOGGER.error('A valid token is missing. None supplied')
                 response = {'message': 'A valid token is missing'}
                 return json.dumps(response), 401
+            if post_boot and _post_boot_report(token, kwargs.get('node')):
+                return function(**kwargs)
             try:
                 claims = jwt.decode(token, CONSTANT['API']['SECRET_KEY'], algorithms=['HS256'])
             except jwt.exceptions.DecodeError:

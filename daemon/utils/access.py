@@ -87,6 +87,11 @@ ROOTUS = {
 BITS = {'r': 4, 'w': 2, 'x': 1}
 COLUMNS = ('owners', 'usergroups', 'access')
 
+# A node's provision token changes its own node, but not the hardware the node sits on
+# nor what identifies it: these body keys stay with users.
+PROVISION_REFUSED = {'node': {'newnodename', 'bmcsetup', 'redfishsetup', 'biosconfig', 'setupbmc', 'setupredfish',
+                              'unmanaged_bmc_users', 'switch', 'switchport', 'tpm_uuid', 'tpm_pubkey', 'tpm_sha256'}}
+
 # A request body carries its object under the route's segment, which is not the table name
 # for /config/profiles and /config/otherdev. Children aliased to a parent keep their own body.
 BODY_KEYS = {table: segment for segment, table in ALIAS.items() if table in GOVERNED and segment not in CHILDREN}
@@ -275,6 +280,9 @@ class Access():
                 # a program that vouches for people never acts as itself: the flag is the whole
                 # of what it may do, and that happens at the token exchange, not here
                 raise AccessRefused(403, f"using the token of {rows[0]['username']} is not permitted: it is a delegate and may only obtain tokens for others")
+            if Helper().make_bool(rows[0].get('nodeaccount')) is True:
+                # as the delegate above: what this account may do happens on /tpm, not here
+                raise AccessRefused(403, f"using the token of {rows[0]['username']} is not permitted: it is the node account and may only obtain a node's token")
             admin = Helper().make_bool(rows[0]['admin']) is True or (
                 rows[0]['source'] == 'pam' and self.in_admin_group(rows[0]['username']))
             usergroups, hardware = {}, set()
@@ -705,11 +713,18 @@ class Access():
         Input - what the route requires, for a request that came with a node's provision token
         Output - (True, None, None) or (False, code, message). Such a token passes no other
                  check here, and chmod, chgrp and chown refuse it, so the write body is the
-                 one way it could set the three columns.
+                 one way it could set the three columns. It writes to a node that exists,
+                 and not the keys in PROVISION_REFUSED.
         """
         try:
             if requirement and requirement.get('name') is not None:
-                self._no_columns_in_body(requirement.get('entity'), requirement['name'])
+                entity, name = requirement.get('entity'), requirement['name']
+                self._no_columns_in_body(entity, name)
+                named = sorted(set(self._body_of(entity, name)) & PROVISION_REFUSED.get(entity, set()))
+                if named:
+                    raise AccessRefused(403, f"setting {', '.join(named)} on {entity} {name} is not permitted with a node's token")
+                if entity == 'node' and requirement.get('bit') == 'w' and self.row(entity, name) is None:
+                    raise AccessRefused(403, f"creating node {name} is not permitted with a node's token")
         except AccessRefused as exp:
             return False, exp.code, exp.message
         return True, None, None

@@ -233,7 +233,7 @@ def monitor_status_get(node=None):
 
 @monitor_blueprint.route("/monitor/node/<string:node>", methods=['POST'])
 @validate_name
-@provision_token_required
+@provision_token_required(post_boot=True)
 @input_filter(checks=['monitor:status'], skip=None)
 def monitor_status_post(node=None):
     """

@@ -44,6 +44,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from utils.log import Log
 from utils.database import Database
 from base.user import User
+from base.monitor import Monitor
 from utils.helper import Helper
 from utils.audit import Audit
 from common.constant import CONSTANT
@@ -339,12 +340,16 @@ class Authentication():
             self.logger.info(f"cluster security = {cluster[0]['security']}")
         if string:
             if 'tpm_sha256' not in request_data:
+                self.node_refused(node, 'TPM value missing or different')
                 return False, 'no result'
             if request_data['tpm_sha256'] != string:
+                self.node_refused(node, 'TPM value missing or different')
                 return False, {'message' : 'invalid TPM information'}
         elif not key:
             fstatus, fresponse = self.node_login(request_data, nodename)
             if fstatus is False:
+                if security:
+                    self.node_refused(node, 'account or password not accepted')
                 return fstatus, fresponse
         if not node:
             self.logger.warning(f'TPM auth for {nodename} refused: Luna has no such node')
@@ -355,6 +360,7 @@ class Authentication():
         except Exception as exp:
             if security:
                 self.logger.error(f'TPM key check for {nodename} failed, no token is issued with security on: {exp!r}')
+                self.node_refused(node, 'TPM key check failed, see the controller log')
                 return False, f'The TPM key check for {nodename} failed: see the log of the controller'
             # with security off the check reports and never refuses: a fault in it costs no token
             self.logger.error(f'TPM key check for {nodename} failed, the token is issued without it: {exp!r}')
@@ -373,6 +379,7 @@ class Authentication():
             self.logger.warning(f'TPM auth for {nodename} refused: {message}')
             Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
                            outcome='refused', code=401, detail=message)
+            self.node_refused(node, f'TPM key not proven ({outcome})')
             return False, message
         if string and outcome != 'registered':
             Audit().record(username=request_data.get('username'), method='POST', path=f'/tpm/{nodename}',
@@ -394,6 +401,21 @@ class Authentication():
         response = {"token" : jwt_token}
         self.logger.debug(f"my response: {response}")
         return True, response
+
+
+    def node_refused(self, node=None, reason=None):
+        """
+        Shows a refused sign-in as the state of the node, with the reason as its status.
+        """
+        if not node:
+            return
+        name = node[0]['name']
+        monitoring = Database().get_record(table='monitor', where=f"tableref='node' AND tablerefid='{node[0]['id']}'")
+        state, shown = (monitoring[0]['state'], monitoring[0]['status']) if monitoring else (None, None)
+        # anybody can be refused in the name of a node, so only a node at sign-in is
+        # touched; and it retries, so the same reason again writes nothing
+        if state == 'install.discovered' or (state == 'install.refused' and shown and shown != reason):
+            Monitor().update_nodestatus(name, {'monitor': {'status': {name: {'state': 'install.refused', 'status': reason}}}})
 
 
     def node_login(self, request_data=None, nodename=None):

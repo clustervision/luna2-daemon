@@ -629,3 +629,160 @@ def test_no_sentence_when_no_node_is_refused_or_security_does_not_go_on(cluster_
     for node in ('node001', 'node002', 'node003'):
         set_node(node, tpm_pubkey=keypair()[1])
     assert (change_cluster(security='y').status_code, security()) == (204, 1), 'off to on, every node has a key'
+
+
+# A refused node says so, and why, as its status.
+
+def report(node='node001', **fields):
+    """A state as a node or the boot route reports it."""
+    from base.monitor import Monitor
+    status, message = Monitor().update_nodestatus(node, {'monitor': {'status': {node: fields}}})
+    assert status is True, message
+
+
+def monitored():
+    from utils.database import Database
+    return [(row['state'], row['status']) for row in Database().get_record(table='monitor', where="tableref='node'")]
+
+
+def shown(node='node001'):
+    """The status of the node as the show and as the list answer it."""
+    client, headers = routes_app().test_client(), {'x-access-tokens': admin_token()}
+    answers = [client.get(path, headers=headers) for path in (f'/config/node/{node}', '/config/node')]
+    assert [answer.status_code for answer in answers] == [200, 200], answers
+    return [json.loads(answer.data)['config']['node'][node]['status'] for answer in answers]
+
+
+@pytest.fixture
+def status_writes(monkeypatch):
+    """Count the status writes, without stopping them."""
+    from base.monitor import Monitor
+    real, calls = Monitor.update_nodestatus, []
+
+    def counting(self, node=None, request_data=None):
+        calls.append(request_data['monitor']['status'][node])
+        return real(self, node, request_data)
+    monkeypatch.setattr(Monitor, 'update_nodestatus', counting)
+    return calls
+
+
+def refuse(case, monkeypatch=None):
+    """One refused sign-in of node001 along each way node_token refuses, and the reason it is to show."""
+    private, public = keypair()
+    challenge = challenge_for()
+    signed = {'tpm_pubkey': public, 'tpm_challenge': challenge, 'tpm_signature': sign(private, challenge)}
+    body, reason = NODE_ACCOUNT, f'TPM key not proven ({case})'
+    if case in ('string missing', 'string different'):
+        set_node(tpm_sha256=STRING)
+        body = {**NODE_ACCOUNT, **({'tpm_sha256': 'b' * 64} if case == 'string different' else {})}
+        reason = 'TPM value missing or different'
+    elif case == 'account':
+        body, reason = {'username': 'luna-node', 'password': 'Wr0ngGuess'}, 'account or password not accepted'
+    elif case == 'other key':
+        set_node(tpm_pubkey=keypair()[1])
+        body = signed
+    elif case == 'proof failed':
+        body = {**signed, 'tpm_challenge': challenge_for('node002'), **NODE_ACCOUNT}
+    elif case == 'not registered':
+        set_node('node002', tpm_pubkey=public)
+        body = {**signed, **NODE_ACCOUNT}
+    elif case == 'check fault':
+        from utils.database import Database
+        real = Database.update
+
+        def broken(self, table=None, row=None, where=None):
+            if table == 'node':
+                raise OSError('the database is gone')
+            return real(self, table, row, where)
+        monkeypatch.setattr(Database, 'update', broken)
+        body, reason = {**signed, **NODE_ACCOUNT}, 'TPM key check failed, see the controller log'
+    code, answer = post('/tpm/node001', **body)
+    assert code == 401 and 'token' not in answer, (case, answer)
+    return reason
+
+
+REFUSALS = ['string missing', 'string different', 'account', 'no proof', 'other key', 'proof failed',
+            'not registered', 'check fault']
+
+
+@pytest.fixture
+def two_nodes(secure):
+    """security on, and beside node001 a node002 that has not booted"""
+    from utils.database import Database
+    secure('node', name='node002', groupid=Database().get_record(table='group')[0]['id'])
+    return secure
+
+
+@pytest.fixture
+def at_sign_in(two_nodes):
+    """node001 as the boot route leaves it"""
+    report(state='install.discovered')
+    return two_nodes
+
+
+@pytest.mark.parametrize('case', REFUSALS)
+def test_a_refused_node_shows_it_and_why_until_it_is_accepted(at_sign_in, status_writes, monkeypatch, case):
+    from utils.monitor import Monitor
+    del status_writes[:]
+    reason = refuse(case, monkeypatch)
+    assert monitored() == [('install.refused', reason)]
+    assert shown() == [f'Luna installer: refused: {reason}', 'Luna installer: refused']
+    client = routes_app().test_client()
+    assert json.loads(client.get('/monitor/node/node001').data) == {
+        'monitor': {'status': {'node001': {'status': 500, 'state': 'install.refused'}}}}
+    listed = json.loads(client.get('/monitor/node').data)['monitor']['status']['node']['node001']
+    assert (listed['state'], listed['status']) == ('node001 install.refused', '500')
+    # readers find a step by its name in the shown text: a reason holds none, and no quote the insert would change
+    steps = {word for states in Monitor().node_state.values() for state in states for word in state.split('.')[1:]}
+    assert not [word for word in steps if word in reason] and "'" not in reason, reason
+    refuse(case, monkeypatch)
+    assert len(status_writes) == 1, 'a node that retries writes nothing'
+    report(state='install.rendered')
+    assert monitored() == [('install.rendered', None)]
+    assert shown() == ['Luna installer: rendered'] * 2
+
+
+def test_another_reason_is_written_once(at_sign_in, status_writes):
+    refuse('no proof')
+    del status_writes[:]
+    for _ in range(2):
+        reason = refuse('account')
+    assert monitored() == [('install.refused', reason)] and len(status_writes) == 1, status_writes
+    assert shown() == [f'Luna installer: refused: {reason}', 'Luna installer: refused']
+
+
+@pytest.mark.parametrize('before', [{'state': 'install.booted'}, {'state': 'install.refused'}, {},
+                                    {'state': 'Node configuration for switch is invalid', 'status': '501'}])
+@pytest.mark.parametrize('case', REFUSALS)
+def test_only_a_node_at_sign_in_is_touched(two_nodes, status_writes, monkeypatch, before, case):
+    """guard: anybody can be refused in the name of a running node, or of one lpart refused"""
+    if before:
+        report(**before)
+    rows, texts = monitored(), shown()
+    del status_writes[:]
+    refuse(case, monkeypatch)
+    assert status_writes == [] and monitored() == rows and shown() == texts
+    assert 'TPM' not in str(texts) and 'account' not in str(texts), texts
+
+
+def test_only_a_refusal_shows_its_status_column(cluster):
+    """guard: lpart refuses without a reason, and the column of any other state is not shown"""
+    from utils.monitor import Monitor
+    report(state='install.refused')
+    assert shown() == ['Luna installer: refused'] * 2
+    for state in {state for states in Monitor().node_state.values() for state in states} - {'install.refused'}:
+        report(state=state, status='some text')
+        assert shown() == [Monitor().installer_state(state)[0]] * 2, state
+    report(state='install.refused', status='why')
+    assert shown() == ['Luna installer: refused: why', 'Luna installer: refused'], 'the list stays narrow'
+
+
+def test_with_security_off_or_for_an_unknown_node_no_status_is_written(cluster, status_writes):
+    """guard"""
+    report(state='install.discovered')
+    del status_writes[:]
+    assert post('/tpm/node001', username='luna-node', password='Wr0ngGuess')[0] == 401
+    set_security(1)
+    assert post('/tpm/node999', **NODE_ACCOUNT)[0] == 401
+    assert status_writes == [] and monitored() == [('install.discovered', None)]
+    assert shown() == ['Luna installer: discovered'] * 2

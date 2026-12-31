@@ -26,7 +26,7 @@ CASES = {
     'renamed': ('before-1700000000.tar.bz2', True, [('before', '2026-12-04 13:00:00')], '2026-12-04 13:00:00'),
     'twice': ('twice-1700000000.tar.bz2', True,
               [('twice', '2026-12-06 15:00:00'), ('former', '2026-12-05 14:00:00')], '2026-12-06 15:00:00'),
-    'norow': ('norow-1700000000.tar.bz2', True, [], 'incomplete'),
+    'norow': ('norow-1700000000.tar.bz2', True, [], 'unknown'),
     'unpacked': (None, False, [], 'never'),
     'cleared': ('', False, [], 'never'),
 }

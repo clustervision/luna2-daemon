@@ -76,14 +76,16 @@ class Monitor(object):
             ]
         }
 
-    def installer_state(self,state,status=404):
+    def installer_state(self,state,status=404,reason=None):
         if state in self.node_state[204]:
             state = state.replace("install.", '')
             state = f'Luna installer: {state}'
             return state,200
         elif state in self.node_state[500]:
+            # only a refusal keeps a reason, in the status column of its row
+            reason = f': {reason}' if state == 'install.refused' and reason else ''
             state = state.replace("install.", '')
-            state = f'Luna installer: {state}'
+            state = f'Luna installer: {state}{reason}'
             return state,500
         return state,status
 

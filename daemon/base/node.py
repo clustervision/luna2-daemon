@@ -616,7 +616,7 @@ class Node():
             node['status'] = None
             monitoring = Database().get_record(table='monitor', where=f"tableref='node' AND tablerefid='{nodeid}'")
             if monitoring:
-                node['status'], *_ = Monitor().installer_state(monitoring[0]['state'])
+                node['status'], *_ = Monitor().installer_state(monitoring[0]['state'], reason=monitoring[0]['status'])
             node['service'] = Helper().make_bool(node['service'])
             node['setupbmc'] = Helper().make_bool(node['setupbmc'])
             node['setupredfish'] = Helper().make_bool(node.get('setupredfish'))

@@ -297,7 +297,7 @@ class OSImage():
         """
         if not imagefile:
             return 'never'
-        return created or 'incomplete'
+        return created or 'unknown'
 
     @body_checked('osimage')
     def update_osimage(self, name=None, request_data=None):
